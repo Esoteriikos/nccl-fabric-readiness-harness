@@ -44,69 +44,70 @@ looks like this (from the timing model in `tests/`, one NIC link at 80 % of its 
 FAIL  rail-optimised-4x8
 
 Suspect (low bandwidth):
-  n1-gpu3--n1-nic3, n1-nic3, n1-nic3--leaf3 (these cannot be told apart): 7 of 7 pairs across it slow
+  n1-gpu3--n1-nic3, n1-nic3, n1-nic3--leaf3 (these cannot be told apart): 6 of 6 pairs across it slow
 
 Static check:
   no problems
 
 Evidence:
-  n1-gpu3 to n3-gpu3, 64 MiB: 28% slower than its class (p=1e-28)
-  n0-gpu5 to n1-gpu3, 64 MiB: 26% slower than its class (p=1e-27)
+  n1-gpu3 to n3-gpu5, 64 MiB: 26% slower than its class (p=3e-15)
+  n0-gpu3 to n1-gpu3, 64 MiB: 24% slower than its class (p=1e-14)
   ...
 ```
 
 Other commands:
 
 - `fabricready analyse run.json` repeats the analysis on a saved run, without GPUs.
+- `--max-seconds 10` limits the time for pair tests. A fault that is found and pinned down
+  ends the run sooner.
+- `--fixed` decides all pairs beforehand, so that every run is alike.
 - `--baseline healthy.json`, on `check` and `analyse`, also compares with a saved
-  healthy run. This is the only way to catch a fabric that is slow everywhere.
+  healthy run, which catches a fabric that is slow everywhere.
 - `fabricready static --topology fabric.yaml` runs the inventory check on one host.
 
 ## Results
 
-**On timings from the fabric model in [`tests/fabric_model.py`](tests/fabric_model.py)**:
-4 nodes of 4 GPUs, rail-optimised, 40 runs per fault, about 2 s of modelled test time. *Static
-check* is the NIC port state and rate, which is what `ibstat` shows.
+Timings come from the fabric model in [`tests/fabric_model.py`](tests/fabric_model.py), and
+the times are seconds of its clock: 4 nodes of 4 GPUs, rail-optimised, 200 runs per fault,
+with a limit of 2 s for the pair tests. *Static check* is the NIC port state and rate, which is
+what `ibstat` shows.
 
-| Fault put into the model | Static check finds it | This tool finds it | Right component first |
-|---|---|---|---|
-| NIC link at 50 % speed, port reports full rate | 0 % | 100 % | 100 % |
-| NIC link at 90 % speed, port reports full rate | 0 % | 100 % | 100 % |
-| One leaf-to-spine link at 50 % speed | 0 % | 100 % | 95 % |
-| 10 % of a leaf's uplink bandwidth taken | 0 % | 100 % | 100 % |
-| NIC link with a 10 % chance of a retransmit per 64 MiB | 0 % | 100 % | 95 % |
+| Fault put into the model | Static check finds it | This tool finds it | Right component first | Mean test time |
+|---|---|---|---|---|
+| NIC link at 50 % speed, port reports full rate | 0 % | 100 % | 98.5 % | 0.6 s |
+| NIC link at 95 % speed, port reports full rate | 0 % | 100 % | 99.5 % | 0.7 s |
+| One leaf-to-spine link at 50 % speed | 0 % | 100 % | 99 % | 0.6 s |
+| 10 % of a leaf's uplink bandwidth taken | 0 % | 100 % | 99.5 % | 0.3 s |
+| NIC link with a 10 % chance of a retransmit per 64 MiB | 0 % | 100 % | 95.5 % | 1.0 s |
+| NIC cabled to the wrong leaf | 0 % | 100 % | 98.5 % | 0.5 s |
 
-On 400 healthy runs of the same model it raised no alarm. Reproduce every row with:
+On healthy runs of the same model it raised 12 alarms in 2,000, within its budget of 1 %.
+
+**What follow-up saves.** The same analysis, on a schedule decided beforehand (`--fixed`) and
+with rounds chosen as the results come in:
+
+- The 10 faults that both find in every run take 0.3 to 0.9 s with follow-up, and 1.7 to
+  2.6 s on the fixed schedule of 40 repeats.
+- A NIC link with a 5 % chance of a retransmit per 64 MiB is found in 97.5 % of runs in 2.7 s
+  with follow-up, and in 88 % in 3.4 s on a fixed schedule of 80 repeats.
+
+**At 1,024 GPUs**, on 4 threads of an AMD EPYC 7763, planning the first pass takes 0.3 s, no
+follow-up decision takes more than 1.7 s, and the final analysis of up to 183,360 samples
+takes at most 1.6 s. The one slow NIC put into the model is named, at 50 % and at 95 % speed.
+The rows are in [`results/analysis-load.csv`](results/analysis-load.csv), from
+`uv run python tests/load.py results/analysis-load.csv`.
+
+All 17 faults and 7 schedules are in
+[`results/generated-timings.csv`](results/generated-timings.csv), from the
+[`rates`](.github/workflows/rates.yml) workflow or by hand:
 
 ```bash
 uv run python tests/sweep.py run part.csv
 uv run python tests/sweep.py merge results/generated-timings.csv part.csv
 ```
 
-**On a GPU cluster**, each row is one fault put on real hardware and tested three ways. The
-last columns are this tool, *nccl-tests* is `all_reduce_perf`.
-
-| Fault | Static finds it | nccl-tests slows down | Detected | Component named | Test length | Hardware | Commit |
-|---|---|---|---|---|---|---|---|
-| None | | | | | | | |
-| One NIC limited to half rate | | | | | | | |
-| One leaf's uplinks carrying other traffic | | | | | | | |
-
-Commands per row, with `$RUN` standing for the `torchrun` options above:
-
-```bash
-# Every row: static, nccl-tests, this tool
-fabricready static --topology fabric.yaml
-mpirun -np 32 --hostfile hosts ./all_reduce_perf -b 1M -e 512M -f 8 -g 1
-torchrun $RUN -m fabricready check --topology fabric.yaml --json results/<row>.json
-
-# One NIC limited to half rate (RoCE, on one node, before the commands above)
-sudo mlnx_qos -i <interface> --ratelimit=200,200,200,200,200,200,200,200
-
-# One leaf's uplinks carrying other traffic (start on spare hosts, crossing that leaf)
-ib_write_bw -d <device> --run_infinitely                 # receiver
-ib_write_bw -d <device> --run_infinitely <receiver>      # sender
-```
+[`docs/gpu-runbook.md`](docs/gpu-runbook.md) has the commands that put faults on a real
+cluster and compare this tool with `all_reduce_perf`.
 
 ## Design
 
@@ -114,27 +115,33 @@ The hard part is twofold: telling a slow link from ordinary variance with a few 
 samples per pair, and naming one component when every pair crosses several.
 
 **Rounds that do not disturb each other.** Pairs run at the same time only if they share
-neither a GPU nor the uplinks of a leaf. Two pairs hashed onto one uplink would each see half the
-bandwidth and look like a fault on a healthy fabric. The list of rounds is repeated as a
-whole, so a burst of noise costs each pair one sample instead of costing one pair all of
-its samples.
+neither a GPU nor the uplinks of a leaf. Two pairs hashed onto one uplink would each see
+half the bandwidth and look like a fault on a healthy fabric. The list of rounds is repeated
+as a whole, so a burst of noise costs each pair one sample instead of costing one pair all
+of its samples.
 
 **PXN is off during the test.** With it on, NCCL carries cross-rail traffic over NVLink to
 the GPU on the destination rail, and the spine switches are never tested. Set
 `NCCL_PXN_DISABLE=0` to override this.
 
-**Two tests, one budget.** The first asks whether a pair is slower than the spread of
-healthy pairs explains, and by at least 5 %. The spread is measured in the same run, on the
-faster half of the pairs, so the tolerance adapts to the fabric. The second finds lost
-packets and flapping links, which leave the median alone: samples far above their pair's
-median are pooled over all pairs that cross a component and compared with the rest by
-Fisher's exact test. Holm's correction covers both, so a healthy fabric fails the pair tests
-with a chance of about 1 % (`--budget`).
+**Three tests, one budget.** The first asks whether a pair is slower than the spread of
+healthy pairs explains. The second asks the same of the mean over all pairs that cross a
+component, where the harmless differences between pairs average out. The third finds lost
+packets and flapping links, which leave the median alone, by pooling samples far above their
+pair's median. The spread is measured in the same run, on the faster half of the pairs, so
+the tolerance adapts to the fabric. A healthy fabric fails the pair tests with a chance of at
+most about 1 % (`--budget`).
 
 **Likelihood instead of counting.** For each component, the analysis computes how likely
-the observed slow and normal pairs are if that component were at fault. Endpoints do not
-know which spine their traffic takes, so a component counts by the share of equal-cost
-paths that cross it. Components that fit equally well are reported together.
+the observed slowdowns are if that component were at fault. Endpoints do not know which
+spine their traffic takes, so a component counts by the share of equal-cost paths that
+cross it. Components that fit equally well are reported together.
+
+**The next rounds go where they tell most.** After a short first pass, each batch of rounds is
+chosen from the results so far. Pairs are ranked by how much one look at them would tell the
+suspects apart, and unused pairs from the whole fabric run alongside at no cost in time.
+Pairs that were very slow run again one at a time, which clears those that only shared a
+round with a miscabled NIC. Most of the error budget is kept for the last look at the data.
 
 Rejected:
 
@@ -145,7 +152,7 @@ Rejected:
   over it, and this score cannot weigh that against a switch that all of them cross.
 - *Localising from all-reduce.* Every rank reports the same time.
 
-[`docs/writeup.md`](docs/writeup.md) has the references, the trade-offs and the full
+[`docs/writeup.md`](docs/writeup.md) has the references, what was rejected and the full
 results, and [`results/`](results/) the raw numbers.
 
 ## Resume names
