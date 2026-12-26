@@ -9,6 +9,8 @@ From the roadmap in `Github_Updates/github-roadmap.md`. Standards in `Github_Upd
 ## Status
 
 Level 1: the code is complete, and the NCCL path has not been executed on GPUs yet.
+Level 2 is half done: the rates below are from generated timings, and the comparison on a
+GPU cluster is open.
 
 What has been checked, on a machine without GPUs:
 
@@ -19,6 +21,36 @@ What has been checked, on a machine without GPUs:
 
 What only a GPU cluster can check: NCCL timings and their noise, whether 40 repeats are
 enough on real links, and every row of the results table in the README.
+
+### Rates on generated timings
+
+Source: `tests/fabric_model.py`, whose noise and latency constants are assumptions.
+Four nodes of four GPUs, rail-optimised, 40 trials per row, 400 for healthy. All rows are
+in `results/generated-timings.csv`, written by
+`uv run python tests/sweep.py results/generated-timings.csv`.
+
+"First" means that the faulty component is in the first suspect group. The short test has
+10 repeats and takes 0.5 to 0.7 s of modelled time, the default has 40 and takes about 2 s.
+
+| Fault | Static check | Short: found | first | Default: found | first |
+|---|---|---|---|---|---|
+| None (false alarms) | 0 % | 0.7 % | | 0 % | |
+| NIC link at 50 %, port reports it | 100 % | 100 % | 100 % | 100 % | 100 % |
+| NIC link at 50 % | 0 % | 100 % | 100 % | 100 % | 100 % |
+| NIC link at 93 % | 0 % | 85 % | 83 % | 100 % | 98 % |
+| NIC link at 95 % | 0 % | 38 % | 20 % | 80 % | 68 % |
+| NIC link at 97 % | 0 % | 8 % | 3 % | 3 % | 3 % |
+| One uplink at 50 % | 0 % | 100 % | 95 % | 100 % | 95 % |
+| NIC link, 10 % chance of a retransmit per 64 MiB | 0 % | 18 % | 18 % | 100 % | 95 % |
+| NIC link, 5 % chance | 0 % | 5 % | 5 % | 48 % | 45 % |
+| NIC link down 20 % of the time | 10 to 18 % | 20 % | 18 % | 98 % | 93 % |
+| NIC link down 5 % of the time | 3 to 10 % | 8 % | 8 % | 73 % | 65 % |
+| 10 % of a leaf's uplinks taken | 0 % | 100 % | 73 % | 100 % | 100 % |
+| NIC cabled to the wrong leaf | 0 % | 93 % | 75 % | 100 % | 95 % |
+
+The method loses on slowdowns near and below its 5 % tolerance, and on rare events when
+the test is short. The static check is as good, and free, when the port itself reports the
+problem. A static check that also audits cabling would find the wrong leaf every time.
 
 ## The question
 
