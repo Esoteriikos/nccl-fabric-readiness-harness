@@ -34,6 +34,7 @@ class Report:
             "static_check": self.run.inventory,
             "evidence": {
                 "slow_pairs": [asdict(s) for s in self.analysis.slow_pairs],
+                "slow_components": [asdict(s) for s in self.analysis.slow_components],
                 "slow_tails": [asdict(s) for s in self.analysis.slow_tails],
                 "slow_classes": self.analysis.slow_classes,
             },
@@ -83,6 +84,12 @@ class Report:
         if len(a.slow_pairs) > SHOWN:
             lines.append(f"and {len(a.slow_pairs) - SHOWN} more slow pairs")
         if not a.slow_pairs:
+            lines += [
+                f"{', '.join(c.components)}, {_size(c.size_bytes)}: {c.pairs} pairs are"
+                f" {c.slowdown:.1%} slower on average (p={c.p_value:.1g})"
+                for c in a.slow_components[:SHOWN]
+            ]
+        if not (a.slow_pairs or a.slow_components):
             lines += [
                 f"{t.outliers} of {t.samples} samples across {', '.join(t.components)} are more"
                 f" than {t.slowdown:.0%} slow, {t.rate_elsewhere:.2%} elsewhere (p={t.p_value:.1g})"
