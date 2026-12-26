@@ -6,6 +6,11 @@ From the roadmap in `Github_Updates/github-roadmap.md`. Standards in `Github_Upd
 
 **Resume names:** Fabric Readiness Harness, Fabric Replay Bench
 
+## Status
+
+Level 0. Topology description and presets are in. The runner, analysis and report are
+being built. The NCCL path has not been executed on GPUs yet.
+
 ## The question
 
 Before a training job starts, can a test that runs for a few seconds tell whether the
@@ -18,184 +23,108 @@ links that are up at full speed and still slow.
 
 ## The baseline
 
-Static inventory checks, which is what `ibdiagnet`, `ibstat` and `ethtool` give you:
-every link is up, every link negotiated the expected speed, and (when a cabling plan
-exists) every port's neighbour is the planned one. In this repo the static check reads
-the same fields from the topology description, so it catches exactly what those tools
-catch: a link that is down, a link that negotiated a lower speed, and a mis-cabled
-port when a cabling plan is given. It cannot see a link that is up at full speed and
-dropping packets, a link that flaps between probes, or a switch port saturated by
-another job.
+Static inventory checks: every port is active, every port negotiated the expected
+rate. `ibstat`, `ibdiagnet` and `ethtool` report these; here they are read from
+`/sys/class/infiniband`. They cannot see a link that is up at full rate and dropping
+packets, a link that flaps between probes, or a switch whose uplinks are saturated.
 
-The second baseline is a plain `nccl-tests` all-reduce sweep: it detects slow fabrics
-but every rank sees the same slow time, so it cannot say which link is at fault.
+The second baseline is an `nccl-tests` all-reduce sweep. It detects a slow fabric, but
+every rank waits for the slowest one, so it cannot say which link is at fault.
 
 ## The hard problem
 
-Two things are hard:
+1. **Telling a degraded link from normal variance in a few seconds.** Each rank pair
+   gets only a handful of samples, the noise has a heavy tail, and hundreds of pairs
+   are tested at once. The detector needs a stated false-positive budget that holds
+   over the whole run, not per pair.
 
-1. **Telling a degraded link from normal variance in a few seconds.** Bandwidth
-   measurements on a healthy fabric vary by a few percent run to run, with
-   occasional stragglers. A short test gives each rank pair only a handful of
-   samples. A threshold tuned by hand either misses mild degradation or fails
-   healthy fabrics. The detector needs a statistical test with a stated
-   false-positive budget, and the budget has to hold when the test is run across
-   many rank pairs at once.
-
-2. **Localising the fault in a multi-tier fabric.** A collective such as all-reduce
-   is bottlenecked by its slowest link, so all ranks report the same slow time and
-   the collective alone names nothing. Pairwise measurements do carry location, but
-   each rank pair crosses several links (NIC, leaf, spine), and a slow pair is
-   consistent with any of them. The analysis has to intersect the paths of the slow
-   pairs over the topology and name the smallest component that explains them, and
-   it has to prefer "this switch" over "these eight links" when every port of a
-   switch is implicated.
+2. **Localising the fault in a multi-tier fabric.** Every rank pair crosses several
+   links, so one slow pair is consistent with any of them. Between leaves, ECMP or the
+   subnet manager picks the spine, and an endpoint does not know which. The analysis
+   has to find the component that best explains which pairs are slow and which are
+   not, and has to say so when several components explain it equally well.
 
 ## Design
 
-### Backends
+### Runner
 
-No GPU or InfiniBand on the build machine, so the runner, fault model and analysis
-are built against a backend interface with three implementations:
+`torchrun` starts one process per GPU. Each process joins one NCCL process group and
+walks the same schedule. Collectives are timed on every rank and the slowest rank
+counts. Pair tests are grouped into rounds:
 
-- `simulated`: a topology-aware model of all-reduce, all-to-all and point-to-point
-  bandwidth with injectable link faults and a seeded noise model. This is where the
-  method is developed and where the detection and localisation rates are measured.
-- `gloo`: real `torch.distributed` collectives over TCP between processes on one
-  machine. Real timings, small numbers, no fabric to localise over. It proves the
-  runner and the record format on real collectives.
-- `nccl`: the same interface against the real backend. Written, not tested here, and
-  marked so in the README and in the code.
+- A pair test is a simultaneous exchange (`batch_isend_irecv`), so it loads both
+  directions of every link on the path.
+- A GPU is in at most one pair per round, so a round tests many NICs at once.
+- A leaf switch carries at most one leaf-crossing pair per round. Otherwise two pairs
+  could hash onto one uplink, and a healthy fabric would show pairs at half speed.
+- Repeats are interleaved: the whole list of rounds runs once, then again. A burst of
+  noise then touches every pair once instead of every sample of one pair, and a
+  flapping link gets sampled across the full run.
+- Small messages are sent as a train of exchanges inside one timed sample, because
+  the timer and barrier jitter is as large as one small exchange.
 
-### Topology
-
-Nodes, GPUs, NICs, switches and links in YAML. Each link has a class (`nvlink`,
-`nic-leaf`, `leaf-spine`), a nominal bandwidth, a latency, an admin state, and a
-negotiated speed. Presets:
-
-- `fat-tree`: two-tier non-blocking leaf-spine (Clos), after Al-Fares, Loukissas and
-  Vahdat, "A Scalable, Commodity Data Center Network Architecture", SIGCOMM 2008.
-- `rail-optimised`: each GPU's NIC connects to its own leaf switch (rail), leaves
-  connected through spines, after the NVIDIA DGX SuperPOD reference architecture
-  (DGX H100: 8 GPUs, 8 NICs per node, 32 nodes per scalable unit) and the
-  description of rail-optimised networks in Wang et al., "How to Build Low-cost
-  Networks for Large Language Models (without Sacrificing Performance)?",
-  arXiv:2307.12169, 2023.
-- `rail-only`: rails with no spine, inter-rail traffic goes over NVLink inside the
-  node, from the same paper.
-- `small`: two nodes of four GPUs on one leaf, for tests.
-
-Paths are shortest paths. Where several equal-cost paths exist, one is chosen by a
-deterministic hash of the rank pair (ECMP).
-
-### Simulated collectives
-
-Point-to-point time for size S on a path is `latency + S / min link bandwidth`, where
-a link's bandwidth is shared equally among the flows crossing it at that moment.
-All-to-all issues all rank-pair flows at once and records each pair's time. Ring
-all-reduce takes `2(n-1)` steps of `S/n` bytes, each step as slow as the slowest ring
-edge, so one bad link slows every rank, which is the behaviour that makes all-reduce
-good for detection and useless for localisation. The algorithm bandwidth and bus
-bandwidth definitions follow `nccl-tests` (`busbw = algbw * 2(n-1)/n` for all-reduce).
-
-Noise: each operation's time is multiplied by a log-normal factor with a per-class
-sigma (default 3 %), and with a small probability (default 2 %) by a straggler factor
-drawn from a heavier tail. Both are seeded.
-
-### Faults
-
-Each fault names a component and is applied to the simulated backend with a seed:
-
-- `degraded`: a link's bandwidth multiplied by a factor. Invisible to the static
-  check unless `negotiated_speed` is also lowered (`speed_downgrade`).
-- `intermittent`: each operation crossing the link suffers a retransmit penalty with
-  probability p; a bimodal, not shifted, distribution.
-- `flapping`: the link is down for seeded intervals of simulated time. Traffic
-  reroutes if another path exists, otherwise the operation waits out the outage.
-- `oversubscribed`: a switch whose uplinks carry background load; every flow through
-  it gets a reduced share. Implicates every port of the switch, so localisation
-  should name the switch, not a link.
-- `miscabled_rail`: a GPU's NIC is plugged into the wrong leaf. Same-rail peers that
-  should be one hop away are now three hops away through the spine.
-
-### Test schedule
-
-A schedule is a list of operations: all-reduce at several sizes, all-to-all at one
-size, point-to-point bandwidth between selected rank pairs (by default every
-same-rail pair and a sample of cross-rail pairs), each repeated a few times. The
-runner records one row per operation and rank pair: operation, size, repeat, rank
-pair, time, algorithm bandwidth, bus bandwidth. The whole default schedule is a few
-hundred operations, which on real hardware is seconds.
+`NCCL_PXN_DISABLE=1` is set for the run. With PXN on, NCCL sends cross-rail traffic
+over NVLink to the GPU that owns the destination rail, and the spine is never tested.
 
 ### Analysis
 
-1. **Baseline per link class.** Rank pairs are grouped by the class of their
-   bottleneck link. Within a run the class median and median absolute deviation give
-   a robust baseline, on the assumption that most pairs are healthy. A stored
-   baseline from an earlier healthy run can be given instead and is preferred when
-   present.
-2. **Outliers with a false-positive budget.** For each rank pair a one-sided
-   Mann-Whitney U test asks whether its samples are slower than the rest of its class
-   (leave-one-out). The p-values are corrected with Holm's step-down so that the
-   probability of reporting any slow pair on a healthy fabric is at most the budget
-   (default 1 %). The rank test is chosen over a z-score because the noise is not
-   Gaussian (stragglers, bimodal intermittent faults) and the samples per pair are
-   few.
-3. **Localisation.** Every tested pair's path is a set of links and switches. For
-   each component, `hits` is the number of flagged pairs crossing it and `coverage`
-   the number of tested pairs crossing it. Components are ranked by hit ratio, then
-   hits. Components with identical hit sets are reported as one group (a NIC and its
-   leaf link cannot be told apart by traffic). When most ports of a switch are
-   implicated, the switch is named instead of its ports. This is boolean network
-   tomography (Duffield, "Network Tomography of Binary Network Performance
-   Characteristics", IEEE Trans. Inf. Theory 2006), as used for data-centre link
-   failure inference by Pingmesh (Guo et al., SIGCOMM 2015) and NetBouncer (Tan et
-   al., NSDI 2019).
-4. **Collective gate.** All-reduce bus bandwidth is compared with the stored baseline
-   when one exists, otherwise with the value the topology's nominal link speeds
-   predict, with a tolerance. This detects but does not localise.
+1. **Classes.** Pairs are compared only with pairs of the same kind: inside a node,
+   through one leaf, through a spine. Each time is divided by its class median.
+2. **Shift test.** One-sided Mann-Whitney per pair and size against the rest of the
+   class. A pair is flagged only if it is also slower than the class by a minimum
+   effect (5 %), because on real hardware healthy pairs differ by a percent or two
+   and enough samples make any difference significant.
+3. **Tail test.** Intermittent errors and flaps leave the median alone and add a few
+   very slow samples, too few per pair to notice. They are counted per component,
+   pooling every pair that crosses it, against the rate elsewhere.
+4. **Budget.** Holm's correction over each family, half the budget to each.
+5. **Localisation.** For each component, the likelihood of the observed slow and
+   normal pairs if that component were the faulty one, with each pair weighted by the
+   chance its traffic crosses the component over all equal-cost paths. Components
+   that fit equally well are reported together. This is Boolean network tomography
+   (Duffield, IEEE Trans. Inf. Theory 2006) as used in data centres by NetBouncer
+   (Tan et al., NSDI 2019) and 007 (Arzani et al., NSDI 2018).
+6. **Whole-class check.** If every pair of a class is slow, comparing them with each
+   other shows nothing. The class median is checked against a stored baseline, or
+   against the nominal link rate when there is none.
 
 ### Report
 
-`pass` or `fail`, the suspect component (or group) with its hit ratio and the flagged
-pairs as evidence, the static check result, and the schedule summary, as JSON and as
-a short text summary.
+Pass or fail, the suspect with its evidence, the static check result, and the
+collective bandwidths, as text and JSON. Exit code 0, 1 or 2 so that a job prologue
+can gate on it.
+
+### Fault model
+
+`tests/` holds a fabric timing model used to exercise the analysis with generated
+timings: degraded link, intermittent retransmits, flapping link, saturated switch
+uplinks, NIC cabled to the wrong leaf. It routes each flow by its own ECMP hash, which
+the analysis never sees. It is a test fixture, not a backend.
 
 ## Levels
 
-1. **Works.** `fabricready check --topology rail-optimised --fault degraded:...`
-   runs the schedule on the simulated backend, analyses it and prints a report.
-   The `gloo` backend runs the same schedule between local processes. Tests show
-   each fault type is detected and localised at a stated rate on the simulated
-   backend, and that the healthy false-alarm rate stays inside the budget. CI runs
-   them.
-2. **Measured.** Detection and localisation rate for each fault type against the
-   static check, over fault severities and test durations, in `results/` and the
-   README, including where the method loses (mild degradation, short schedules).
-3. **Hard part.** Adaptive scheduling: spend the remaining time budget on the pairs
-   that would most reduce localisation ambiguity. Multi-fault localisation.
-   Mis-cabling named as such from latency hop counts.
-4. **Proven.** Run on real hardware with the `nccl` backend. Load test the analysis
-   on a 1024-GPU topology. Write-up.
-
-## Done means
-
-Level 1 is done when a stranger can clone the repo, run one command, and see a report
-that names an injected fault; when the simulated-backend tests state and meet a
-detection and localisation rate for every fault type; when the healthy false-alarm
-rate measured over many seeded runs is within the stated budget; when the `gloo`
-backend runs the same runner between local processes in CI; and when the README
-follows `STANDARDS.md` with real output.
+1. **Works.** `torchrun ... -m fabricready check --topology fabric.yaml` runs the
+   schedule over NCCL and prints a report. `fabricready analyse` does the same from a
+   recorded run. Tests on generated timings show each fault type is detected and
+   localised at a stated rate and healthy false alarms stay inside the budget.
+2. **Measured.** On a GPU cluster with injected faults: detection and localisation
+   against static checks and an `nccl-tests` sweep. On generated timings: the same
+   rates over severity and test length, including where the method loses.
+3. **Hard part.** Spend the remaining time on the pairs that best separate the
+   remaining suspects. Several faults at once. Use known routes when the subnet
+   manager can supply them.
+4. **Proven.** Runs on real faults in a real cluster, analysis load test at 1024
+   GPUs, write-up.
 
 ## Decisions
 
-- 2026-12-25: Package is `fabricready`, CLI `fabricready`. The repo name is fixed by
-  the roadmap; new module names avoid "harness".
-- 2026-12-25: Rank test with Holm correction instead of z-scores, because the noise
-  model is non-Gaussian and the per-pair sample count is small.
-- 2026-12-25: `torch` is an optional dependency group (`gloo`), installed from the
-  PyTorch CPU index so CI does not download CUDA wheels. The core package has no
-  heavy dependencies.
-- 2026-12-25: The within-run robust baseline is the default because the question is
-  about a fabric with no history; a stored baseline is supported because real
-  fabrics have one.
+- 2026-12-25: Package and command are named `fabricready`. The repo name is fixed by
+  the roadmap.
+- 2026-12-26: NCCL is the only backend. The fabric timing model moved to `tests/`.
+- 2026-12-26: Route choice is unknown to the analysis. An earlier draft let the
+  analysis use the same hash as the timing model, which would have measured nothing.
+- 2026-12-26: The likelihood replaces ranking components by hit ratio. With unknown
+  routes a bad uplink slows only some of the pairs that might cross it, and a hit
+  ratio cannot weigh that against a switch that all of them cross.
+- 2026-12-26: Pair tests are exchanges, so the faulty direction is not reported. One
+  direction at a time would double the test length.
