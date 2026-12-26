@@ -6,7 +6,7 @@ docs/writeup.md has the reasoning behind each step.
 from __future__ import annotations
 
 import math
-from collections import defaultdict
+from collections import Counter, defaultdict
 from collections.abc import Iterable
 from dataclasses import dataclass, field
 from statistics import NormalDist, median
@@ -20,6 +20,7 @@ from fabricready.topology import Topology
 class Settings:
     budget: float = 0.01  # chance of failing a healthy fabric on pair tests
     min_slowdown: float = 0.05  # smaller lasting differences between pairs are normal
+    min_component_slowdown: float = 0.03  # the same, averaged over a component's pairs
     outlier_slowdown: float = 0.15  # a sample this much over its pair's median is an outlier
     stall_slowdown: float = 2.0  # and this much slower is a stall
     nominal_floor: float = 0.6  # share of the nominal link rate a whole class must reach
@@ -33,6 +34,15 @@ class SlowPair:
     gpus: tuple[str, str]
     size_bytes: int
     slowdown: float  # median time over the healthy time of its class, minus one
+    p_value: float
+
+
+@dataclass(frozen=True)
+class SlowComponent:
+    components: tuple[str, ...]
+    size_bytes: int
+    slowdown: float  # mean over its pairs
+    pairs: int
     p_value: float
 
 
@@ -57,6 +67,7 @@ class Suspect:
 @dataclass
 class Analysis:
     slow_pairs: list[SlowPair] = field(default_factory=list)
+    slow_components: list[SlowComponent] = field(default_factory=list)
     slow_tails: list[SlowTail] = field(default_factory=list)
     slow_classes: list[str] = field(default_factory=list)
     suspects: list[Suspect] = field(default_factory=list)  # best first, all within the margin
@@ -67,7 +78,7 @@ class Analysis:
 
     @property
     def healthy(self) -> bool:
-        return not (self.slow_pairs or self.slow_tails or self.slow_classes)
+        return not (self.slow_pairs or self.slow_components or self.slow_tails or self.slow_classes)
 
 
 @dataclass(frozen=True)
@@ -98,35 +109,46 @@ def analyse(
 
     slowdown, result.pair_spread = _slowdowns(records, classes)
 
-    result.slow_pairs = _shift_tests(
-        ranks, classes, slowdown, result.pair_spread, settings, result.notes
-    )
     groups = _component_groups(topo, pairs)
+    level = {key: math.log(median(xs)) for key, xs in slowdown.items()}
+    members = Counter((size, classes[p]) for size, p in slowdown)
+    for (_, cls), n in sorted(members.items()):
+        note = f"{cls}: {n} pair(s), too few to compare with each other"
+        if n < 3 and note not in result.notes:
+            result.notes.append(note)
+    comparable = {
+        (size, p): x
+        for (size, p), x in level.items()
+        if result.pair_spread > 0 and members[size, classes[p]] >= 3
+    }
+    freedom = len(pairs) / 5
+    result.slow_pairs = _pair_tests(ranks, comparable, result.pair_spread, freedom, settings)
+    result.slow_components = _component_tests(
+        groups, comparable, classes, members, result.pair_spread, freedom, settings
+    )
     # Stalls are counted against the pair's own median, so that a healthy pair that is
     # always a little slower than others does not look intermittent.
-    jumps = {key: [x / median(xs) for x in xs] for key, xs in slowdown.items()}
+    jumps = {key: [x / math.exp(level[key]) for x in xs] for key, xs in slowdown.items()}
     result.slow_tails = _tail_tests(groups, jumps, settings)
 
-    if result.slow_pairs:
-        slow = {s.pair for s in result.slow_pairs}
-        counts = {p: (int(p in slow), 1) for p in pairs}
-        sizes = {s.size_bytes for s in result.slow_pairs}
+    shifts = [*result.slow_pairs, *result.slow_components]
+    if shifts:
+        sizes = {s.size_bytes for s in shifts}
         largest = max(size for size, _ in slowdown)
         result.symptom = "low bandwidth" if largest in sizes else "high latency"
+        result.suspects = _explain_shift(groups, comparable, classes, result.pair_spread, settings)
     elif result.slow_tails:
-        worst = min(result.slow_tails, key=lambda t: t.p_value)
-        counts = _outliers(jumps, worst.slowdown)
         result.symptom = "intermittent stalls"
+        worst = min(result.slow_tails, key=lambda t: t.p_value)
+        result.suspects = _explain_counts(groups, _outliers(jumps, worst.slowdown), settings)
     elif slow_classes - {""}:
-        counts = {p: (int(classes[p] in slow_classes), 1) for p in pairs}
         result.symptom = "a whole class of paths is slow"
-    else:
-        return result
-    result.suspects = _explain(groups, counts, settings.tie_margin)
-    if not (result.slow_pairs or result.slow_tails):
-        # Only a component that every slow pair crosses can slow a whole class.
+        counts = {p: (int(classes[p] in slow_classes), 1) for p in pairs}
         slow_total = sum(k for k, _ in counts.values())
-        result.suspects = [s for s in result.suspects if s.slow_pairs == slow_total]
+        # Only a component that every slow pair crosses can slow a whole class.
+        result.suspects = [
+            s for s in _explain_counts(groups, counts, settings) if s.slow_pairs == slow_total
+        ]
     return result
 
 
@@ -224,39 +246,65 @@ def _check_classes(
     return slow
 
 
-def _shift_tests(
+def _pair_tests(
     ranks: list[str],
-    classes: dict[Pair, str],
-    slowdown: dict[tuple[int, Pair], list[float]],
+    level: dict[tuple[int, Pair], float],
     spread: float,
+    freedom: float,
     settings: Settings,
-    notes: list[str],
 ) -> list[SlowPair]:
-    """Is a pair's median slower than the spread of healthy pairs explains?
+    """Is a pair slower than the spread of healthy pairs explains?
 
-    The unit is the pair, not the sample. Healthy pairs differ by a little, so a test on
-    samples finds every one of them significant once there are enough samples. The spread
-    is an estimate, and on generated timings its relative error is that of a standard
-    deviation with one degree of freedom per five pairs, hence Student's t.
+    `level` is the logarithm of a pair's slowdown. The unit is the pair, not the sample:
+    healthy pairs differ by a little, so a test on samples finds every one of them
+    significant once there are enough samples. The spread is an estimate, and on generated
+    timings its relative error is that of a standard deviation with one degree of freedom
+    per five pairs, hence Student's t.
     """
-    members: dict[tuple[int, str], int] = defaultdict(int)
-    for size, pair in slowdown:
-        members[size, classes[pair]] += 1
     tests: list[tuple[float, SlowPair]] = []
-    for (size, p), values in slowdown.items():
-        cls = classes[p]
-        if members[size, cls] < 3 or spread == 0:
-            note = f"{cls}: {members[size, cls]} pair(s), too few to compare with each other"
-            if note not in notes:
-                notes.append(note)
-            continue
-        typical = median(values)
-        p_value = _t_tail(math.log(typical) / spread, len(classes) / 5)
+    for (size, p), x in level.items():
+        p_value = _t_tail(x / spread, freedom)
         gpus = (ranks[p[0]], ranks[p[1]])
-        tests.append((p_value, SlowPair(p, gpus, size, typical - 1, p_value)))
-    significant = _holm(tests, settings.budget / 2)
+        tests.append((p_value, SlowPair(p, gpus, size, math.expm1(x), p_value)))
+    significant = _holm(tests, settings.budget / 4)
     slow = [s for s in significant if s.slowdown >= settings.min_slowdown]
     return sorted(slow, key=lambda s: -s.slowdown)
+
+
+def _component_tests(
+    groups: list[_Group],
+    level: dict[tuple[int, Pair], float],
+    classes: dict[Pair, str],
+    members: Counter[tuple[int, str]],
+    spread: float,
+    freedom: float,
+    settings: Settings,
+) -> list[SlowComponent]:
+    """The same question for the mean over pairs that surely cross a component.
+
+    Asked for all of them together and for each class alone, since some faults slow only one.
+    The differences between healthy pairs average out, so a smaller slowdown shows. The
+    healthy time itself is estimated from the class, with about twice the variance of a
+    mean, and that error is shared by all pairs of the component.
+    """
+    tests: list[tuple[float, SlowComponent]] = []
+    for size in sorted({size for size, _ in level}):
+        for g in groups:
+            sure = [p for p, w in g.weights.items() if w > 0.999 and (size, p) in level]
+            kinds = sorted({classes[p] for p in sure})
+            subsets = [sure] + [[p for p in sure if classes[p] == c] for c in kinds]
+            for own in subsets if len(kinds) > 1 else [sure]:
+                if len(own) < 2:
+                    continue
+                mean = sum(level[size, p] for p in own) / len(own)
+                reference = min(members[size, classes[p]] for p in own)
+                error = spread * math.sqrt(1 / len(own) + 2 / reference)
+                p_value = _t_tail(mean / error, freedom)
+                found = SlowComponent(g.names, size, math.expm1(mean), len(own), p_value)
+                tests.append((p_value, found))
+    significant = _holm(tests, settings.budget / 4)
+    slow = [c for c in significant if c.slowdown >= settings.min_component_slowdown]
+    return sorted(slow, key=lambda c: c.p_value)
 
 
 def _tail_tests(
@@ -343,18 +391,85 @@ def _component_groups(topo: Topology, pairs: list[Pair]) -> list[_Group]:
     return [_Group(tuple(sorted(names)), weights[names[0]]) for names in merged.values()]
 
 
+SPARED = math.log(0.02)  # a fault that leaves one class of its traffic alone
 SLOW_RATES = (0.005, 0.01, 0.02, 0.05, 0.1, 0.2, 0.35, 0.5, 0.65, 0.8, 0.9, 0.97, 0.995)
 
 
-def _explain(
-    groups: list[_Group], counts: dict[Pair, tuple[int, int]], margin: float
+def _explain_shift(
+    groups: list[_Group],
+    level: dict[tuple[int, Pair], float],
+    classes: dict[Pair, str],
+    spread: float,
+    settings: Settings,
+) -> list[Suspect]:
+    """Rank components by the likelihood of the slowdowns if that component is at fault.
+
+    A fault slows every pair of one class that crosses it, by an amount that is fitted, or
+    none of that class: a NIC on the wrong leaf slows its same-leaf traffic only. Sparing a
+    class is taken to be rare, so that a slow NIC is not blamed on its GPU, whose NVLink
+    traffic is fine. Other pairs are healthy, apart from rare odd ones. The score is
+    relative to a healthy fabric, summed over sizes and classes, minus one for each fitted
+    amount.
+    """
+
+    def density(v: float, mean: float, sigma: float) -> float:
+        z = (v - mean) / sigma
+        return math.exp(-z * z / 2) / (sigma * math.sqrt(2 * math.pi))
+
+    odd = 0.01 * 0.25  # one pair in a hundred, anywhere over a wide range
+    healthy = {key: 0.99 * density(v, 0, spread) + odd for key, v in level.items()}
+    sizes = sorted({size for size, _ in level})
+    least = math.log1p(settings.min_component_slowdown)
+    ranked: list[Suspect] = []
+    for g in groups:
+        parts: dict[tuple[int, str], list[tuple[float, float, float]]] = defaultdict(list)
+        slow: set[Pair] = set()
+        for p, w in g.weights.items():
+            for size in sizes:
+                v = level.get((size, p))
+                if v is not None:
+                    parts[size, classes[p]].append((w, v, healthy[size, p]))
+                    if v > 3 * spread:
+                        slow.add(p)
+        score = 0.0
+        touched: set[str] = set()
+        for (_, cls), part in parts.items():
+            values = sorted(v for _, v, _ in part)
+            above = [v for v in values if v > 2 * spread]
+            shifts = {sum(values) / len(values)}
+            if above:
+                shifts |= {median(above), above[len(above) // 4]}
+            best = 0.0
+            for shift in shifts:
+                if shift < least:
+                    continue
+                around = math.hypot(spread, 0.1 * shift)
+                total = -1.0
+                for w, v, sound in part:
+                    ratio = (0.99 * density(v, shift, around) + odd) / sound
+                    total += math.log(w * 0.98 * ratio + 1 - w * 0.98)
+                best = max(best, total)
+            score += best
+            if best > 0:
+                touched.add(cls)
+        score += SPARED * len({cls for _, cls in parts} - touched)
+        if score > 0:
+            ranked.append(Suspect(g.names, score, len(slow), len(g.weights)))
+    return _within_margin(ranked, settings.tie_margin)
+
+
+def _within_margin(ranked: list[Suspect], margin: float) -> list[Suspect]:
+    ranked = sorted(ranked, key=lambda s: -s.log_likelihood)
+    return [s for s in ranked if s.log_likelihood >= ranked[0].log_likelihood - margin]
+
+
+def _explain_counts(
+    groups: list[_Group], counts: dict[Pair, tuple[int, int]], settings: Settings
 ) -> list[Suspect]:
     """Rank components by the likelihood of the slow counts if that component were at fault.
 
     A pair that crosses the faulty component is slow at one rate, every other pair at a
-    lower one. Both rates are fitted per component. The prior q1^2 prefers a component
-    whose traffic is consistently slow: otherwise "all four uplinks, half the time" fits
-    as well as "one of the four uplinks, always".
+    lower one. Both rates are fitted per component.
     """
     all_slow = sum(k for k, _ in counts.values())
     all_samples = sum(m for _, m in counts.values())
@@ -381,5 +496,4 @@ def _explain(
         if best > -math.inf:
             touched = sum(k > 0 for _, k, _ in crossing)
             ranked.append(Suspect(g.names, best, touched, len(crossing)))
-    ranked.sort(key=lambda s: -s.log_likelihood)
-    return [s for s in ranked if s.log_likelihood >= ranked[0].log_likelihood - margin]
+    return _within_margin(ranked, settings.tie_margin)

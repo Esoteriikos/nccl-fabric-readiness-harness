@@ -17,8 +17,8 @@ HEALTHY_SEEDS = 60
 # Case, then the least share of trials that must be detected and localised.
 CASES = {
     "nic at half speed": (Case("degraded", "nic", 0.5), 1.0, 1.0),
-    "nic at 90 % speed": (Case("degraded", "nic", 0.9), 0.95, 0.95),
-    "uplink at half speed": (Case("degraded", "uplink", 0.5), 0.95, 0.75),
+    "nic at 95 % speed": (Case("degraded", "nic", 0.95), 0.9, 0.9),
+    "uplink at half speed": (Case("degraded", "uplink", 0.5), 0.95, 0.9),
     "nic losing packets": (Case("intermittent", "nic", 0.1), 0.95, 0.75),
     "nic link down 20 % of the time": (Case("flapping", "nic", 0.2), 0.75, 0.75),
     "leaf uplinks half taken": (Case("oversubscribed", "leaf", 0.5), 0.95, 0.95),
@@ -73,6 +73,15 @@ def test_one_bad_uplink_is_not_blamed_on_the_whole_leaf() -> None:
     assert "leaf1--spine2-0" in first
     # Endpoints do not know which uplink their traffic takes, so all four stay in.
     assert all(name.startswith("leaf1--spine") for name in first)
+
+
+def test_a_slow_nic_is_not_blamed_on_its_gpu_or_node() -> None:
+    topo, schedule = fabric("rail-optimised", 4, 4, 10)
+    model = FabricModel(topo, [Fault("degraded", "n2-nic1--leaf1", 0.8)], seed=5)
+    result = analyse(topo, run(schedule, model))
+    named = {name for s in result.suspects for name in s.components}
+    assert "n2-nic1--leaf1" in result.suspects[0].components
+    assert not named & {"n2-gpu1", "n2:nics", "leaf1"}
 
 
 def test_two_leaf_fabric_names_both_ends_of_a_slow_spine_layer() -> None:
