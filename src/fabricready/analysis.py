@@ -1,6 +1,6 @@
 """Finds slow rank pairs and the component that best explains them.
 
-See PLAN.md, "Analysis", for the reasoning behind each step.
+docs/writeup.md has the reasoning behind each step.
 """
 
 from __future__ import annotations
