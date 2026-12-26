@@ -8,9 +8,8 @@ from __future__ import annotations
 import math
 from collections import defaultdict
 from collections.abc import Iterable
-from dataclasses import asdict, dataclass, field
+from dataclasses import dataclass, field
 from statistics import median
-from typing import Any
 
 from fabricready.records import Record, bus_bandwidth
 from fabricready.schedule import Pair
@@ -337,7 +336,3 @@ def _explain(
             ranked.append(Suspect(g.names, best, touched, len(crossing)))
     ranked.sort(key=lambda s: -s.log_likelihood)
     return [s for s in ranked if s.log_likelihood >= ranked[0].log_likelihood - margin]
-
-
-def to_dict(result: Analysis) -> dict[str, Any]:
-    return {"healthy": result.healthy, **asdict(result)}
