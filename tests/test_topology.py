@@ -11,46 +11,32 @@ def test_presets_build_and_round_trip_yaml() -> None:
         assert again.references, name
 
 
-def test_rail_optimised_same_rail_is_one_leaf_hop() -> None:
-    topo = presets.rail_optimised(nodes=2, gpus_per_node=4, spines=2)
-    path = topo.path("n0-gpu1", "n1-gpu1")
-    assert path is not None
-    classes = [lk.link_class for lk in path]
-    assert classes == ["pcie", "nic-leaf", "nic-leaf", "pcie"]
-    assert topo.bottleneck_class(path) == "nic-leaf"
-    cross = topo.path("n0-gpu1", "n1-gpu2")
-    assert cross is not None
-    assert [lk.link_class for lk in cross].count("leaf-spine") == 2
+def test_pair_classes() -> None:
+    rail = presets.rail_optimised(nodes=2, gpus_per_node=4, spines=2)
+    assert rail.pair_class("n0-gpu1", "n0-gpu2") == "intra-node"
+    assert rail.pair_class("n0-gpu1", "n1-gpu1") == "same-leaf"
+    assert rail.pair_class("n0-gpu1", "n1-gpu2") == "cross-leaf"
+    tree = presets.fat_tree(nodes=4, gpus_per_node=2, nodes_per_leaf=2)
+    assert tree.pair_class("n0-gpu0", "n1-gpu1") == "same-leaf"
+    assert tree.pair_class("n0-gpu0", "n2-gpu0") == "cross-leaf"
 
 
-def test_rail_only_cross_rail_goes_over_nvlink() -> None:
+def test_rail_only_has_no_direct_cross_rail_route() -> None:
     topo = presets.rail_only(nodes=2, gpus_per_node=4)
-    path = topo.path("n0-gpu1", "n1-gpu2")
-    assert path is not None
-    classes = [lk.link_class for lk in path]
-    assert "leaf-spine" not in classes
-    assert "nvlink" in classes
+    assert topo.pair_class("n0-gpu1", "n1-gpu2") is None
+    assert topo.path_weights("n0-gpu1", "n1-gpu2") == {}
 
 
-def test_ecmp_choice_is_deterministic_and_spread() -> None:
-    topo = presets.rail_optimised(nodes=8, gpus_per_node=4, spines=4)
-    chosen = set()
-    for n in range(8):
-        for m in range(8):
-            if n != m:
-                p = topo.path(f"n{n}-gpu0", f"n{m}-gpu1")
-                assert p == topo.path(f"n{n}-gpu0", f"n{m}-gpu1")
-                chosen.update(lk.name for lk in p if lk.link_class == "leaf-spine")
-    assert len(chosen) > 4
+def test_rank_order_follows_the_file_past_ten_nodes() -> None:
+    ranks = presets.rail_optimised(nodes=12, gpus_per_node=2).ranks
+    assert ranks[4] == "n2-gpu0"
+    assert ranks[20] == "n10-gpu0"
 
 
-def test_static_check_sees_down_speed_and_cabling_only() -> None:
-    topo = presets.rail_optimised(nodes=2, gpus_per_node=2, spines=1)
-    assert topo.static_check() == []
-    topo.links["n0-nic0--leaf0"].up = False
-    topo.links["n1-nic1--leaf1"].negotiated_gbps = 25.0
-    topo.rewire("n0-nic1--leaf1", "leaf1", "leaf0")
-    problems = topo.static_check()
-    assert any("link down" in p for p in problems)
-    assert any("negotiated 25" in p for p in problems)
-    assert any("plan says leaf1" in p for p in problems)
+def test_path_weights_split_over_equal_cost_paths() -> None:
+    topo = presets.rail_optimised(nodes=4, gpus_per_node=4, spines=4)
+    w = topo.path_weights("n0-gpu0", "n1-gpu1")
+    assert w["n0-nic0--leaf0"] == w["leaf0"] == w["leaf0:uplinks"] == 1.0
+    assert w["spine2"] == w["leaf0--spine2-0"] == 0.25
+    assert "leaf2" not in w
+    assert w["n0-gpu0--n0-nic0"] == 1.0

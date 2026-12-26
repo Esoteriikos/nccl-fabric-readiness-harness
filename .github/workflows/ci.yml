@@ -22,3 +22,14 @@ jobs:
       - run: uv run ruff check .
       - run: uv run ruff format --check .
       - run: uv run pytest
+
+  processes:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+      - uses: astral-sh/setup-uv@v7
+        with:
+          python-version: "3.13"
+      - run: uv sync --locked --group dev
+      - run: uv pip install torch numpy --index-url https://download.pytorch.org/whl/cpu
+      - run: uv run --no-sync pytest tests/test_process_group.py

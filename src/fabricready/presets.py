@@ -27,8 +27,10 @@ from fabricready.topology import Gpu, Link, Switch, Topology
 NIC_GBPS = 50.0  # 400 Gb/s
 NVLINK_GBPS = 450.0  # per direction per GPU, NVLink 4
 PCIE_GBPS = 64.0  # Gen5 x16 per direction
-NIC_LAT_US = 2.0
-SPINE_LAT_US = 1.0
+# Latencies are order-of-magnitude values, not taken from the documents above.
+# The analysis never reads them; it compares measured times with each other.
+NIC_LAT_US = 1.0
+SPINE_LAT_US = 0.5
 NVLINK_LAT_US = 0.5
 PCIE_LAT_US = 0.5
 
@@ -88,7 +90,6 @@ def rail_optimised(
     nics: set[str] = set()
     switches: dict[str, Switch] = {}
     links: dict[str, Link] = {}
-    expected: dict[str, str] = {}
     for g in range(gpus_per_node):
         switches[f"leaf{g}"] = Switch(f"leaf{g}", "leaf", rail=g)
     for n in range(nodes):
@@ -98,7 +99,6 @@ def rail_optimised(
             links[f"{nic}--{leaf}"] = Link(
                 f"{nic}--{leaf}", nic, leaf, "nic-leaf", NIC_GBPS, NIC_LAT_US
             )
-            expected[nic] = leaf
     leaves = [f"leaf{g}" for g in range(gpus_per_node)]
     if nodes > 1:
         _spine_layer(switches, links, leaves, nodes, spines, oversubscription)
@@ -108,7 +108,7 @@ def rail_optimised(
         nics=nics,
         switches=switches,
         links=links,
-        expected_neighbours=expected,
+        nic_devices={g.nic: f"mlx5_{g.index}" for g in gpus.values()},
         description=(
             f"{nodes} nodes x {gpus_per_node} GPUs, one NIC per GPU, NIC i on leaf i (rail i),"
             f" {spines} spines, {oversubscription:g}:1 oversubscription"
@@ -124,7 +124,7 @@ def rail_only(nodes: int = 8, gpus_per_node: int = 8) -> Topology:
         del topo.links[name]
     for name in [n for n, s in topo.switches.items() if s.tier == "spine"]:
         del topo.switches[name]
-    topo._rebuild_adjacency()
+    topo.rebuild_adjacency()
     topo.name = f"rail-only-{nodes}x{gpus_per_node}"
     topo.description = (
         f"{nodes} nodes x {gpus_per_node} GPUs, NIC i on leaf i, no spines;"
@@ -146,7 +146,6 @@ def fat_tree(
     nics: set[str] = set()
     switches: dict[str, Switch] = {}
     links: dict[str, Link] = {}
-    expected: dict[str, str] = {}
     n_leaves = (nodes + nodes_per_leaf - 1) // nodes_per_leaf
     for leaf in range(n_leaves):
         switches[f"leaf{leaf}"] = Switch(f"leaf{leaf}", "leaf")
@@ -158,7 +157,6 @@ def fat_tree(
             links[f"{nic}--{leaf}"] = Link(
                 f"{nic}--{leaf}", nic, leaf, "nic-leaf", NIC_GBPS, NIC_LAT_US
             )
-            expected[nic] = leaf
     leaves = [f"leaf{i}" for i in range(n_leaves)]
     if n_leaves > 1:
         _spine_layer(
@@ -170,7 +168,7 @@ def fat_tree(
         nics=nics,
         switches=switches,
         links=links,
-        expected_neighbours=expected,
+        nic_devices={g.nic: f"mlx5_{g.index}" for g in gpus.values()},
         description=(
             f"{nodes} nodes x {gpus_per_node} GPUs, {nodes_per_leaf} nodes per leaf,"
             f" {spines} spines, {oversubscription:g}:1 oversubscription"
