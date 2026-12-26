@@ -122,18 +122,26 @@ class Topology:
             self._joined[leaves] = leaves[1] in self._count_paths(leaves[0], ("", ""))[0]
         return "cross-leaf" if self._joined[leaves] else None
 
-    def path_weights(self, src: str, dst: str) -> dict[str, float]:
-        """Chance that a flow crosses each link, NIC and switch on its way.
+    def exchange_weights(self, a: str, b: str) -> dict[str, float]:
+        """Chance that an exchange between two GPUs crosses each component.
 
-        The fabric picks one of the equal-cost shortest paths and the endpoints do
-        not know which, so each component gets the share of paths that cross it.
-        `<leaf>:uplinks` stands for all spine-facing ports of a leaf together.
+        The fabric picks one of the equal-cost shortest paths, for each direction, and the
+        endpoints do not know which. `<leaf>:uplinks` stands for all spine-facing ports of
+        a leaf together and `<node>:nics` for all NICs of a node.
         """
-        if (src, dst) not in self._weights:
-            self._weights[src, dst] = self._path_weights(src, dst)
-        return self._weights[src, dst]
+        key = (a, b) if a < b else (b, a)
+        if key not in self._weights:
+            # The two directions may take different routes.
+            weights = {name: 1 - (1 - w) ** 2 for name, w in self.path_weights(a, b).items()}
+            for gpu in key:
+                weights[gpu] = 1.0
+                if not self.same_node(a, b):
+                    weights[f"{self.gpus[gpu].node}:nics"] = 1.0
+            self._weights[key] = {name: round(w, 9) for name, w in weights.items()}
+        return self._weights[key]
 
-    def _path_weights(self, src: str, dst: str) -> dict[str, float]:
+    def path_weights(self, src: str, dst: str) -> dict[str, float]:
+        """The same for one direction, links, NICs and switches only."""
         up, n_up = self._count_paths(src, (src, dst))
         down, n_down = self._count_paths(dst, (src, dst))
         if dst not in up:

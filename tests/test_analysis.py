@@ -7,8 +7,9 @@ from concurrent.futures import ProcessPoolExecutor
 import pytest
 
 from fabric_model import FabricModel, Fault
-from fabricready.analysis import _holm, _hypergeometric_tail, _t_tail, analyse
+from fabricready.analysis import analyse
 from fabricready.runner import run
+from fabricready.stats import holm, hypergeometric_tail, log_mix, t_tail
 from trials import Case, Outcome, fabric, trial
 
 SEEDS = 12
@@ -108,19 +109,25 @@ def test_a_uniformly_slow_fabric_needs_the_baseline() -> None:
 
 def test_hypergeometric_tail_matches_hand_counts() -> None:
     # Drawing 2 of 4 with 2 slow: both slow in 1 of 6 draws, at least one in 5 of 6.
-    assert _hypergeometric_tail(2, 2, 2, 4) == pytest.approx(1 / 6)
-    assert _hypergeometric_tail(1, 2, 2, 4) == pytest.approx(5 / 6)
-    assert _hypergeometric_tail(0, 2, 2, 4) == 1.0
-    assert math.isclose(_hypergeometric_tail(3, 3, 5, 10), 10 / 120)
+    assert hypergeometric_tail(2, 2, 2, 4) == pytest.approx(1 / 6)
+    assert hypergeometric_tail(1, 2, 2, 4) == pytest.approx(5 / 6)
+    assert hypergeometric_tail(0, 2, 2, 4) == 1.0
+    assert math.isclose(hypergeometric_tail(3, 3, 5, 10), 10 / 120)
 
 
 def test_holm_steps_down_and_stops_at_the_first_failure() -> None:
     tests = [(0.02, "c"), (0.001, "a"), (0.012, "b"), (0.9, "d")]
-    assert _holm(tests, 0.05) == ["a", "b", "c"]
-    assert _holm(tests, 0.01) == ["a"]
+    assert holm(tests, 0.05) == ["a", "b", "c"]
+    assert holm(tests, 0.01) == ["a"]
 
 
 def test_t_tail_matches_tables() -> None:
-    assert _t_tail(2.228, 10) == pytest.approx(0.025, rel=0.02)
-    assert _t_tail(3.850, 20) == pytest.approx(0.0005, rel=0.02)
-    assert _t_tail(-2.228, 10) == pytest.approx(0.975, rel=0.02)
+    assert t_tail(2.228, 10) == pytest.approx(0.025, rel=0.02)
+    assert t_tail(3.850, 20) == pytest.approx(0.0005, rel=0.02)
+    assert t_tail(-2.228, 10) == pytest.approx(0.975, rel=0.02)
+
+
+def test_log_mix_survives_very_unlikely_terms() -> None:
+    assert log_mix(0.25, math.log(4), math.log(8)) == pytest.approx(math.log(7))
+    assert log_mix(1.0, -5000.0, 0.0) == -5000.0
+    assert log_mix(0.5, -5000.0, -6000.0) == pytest.approx(-5000 + math.log(0.5))

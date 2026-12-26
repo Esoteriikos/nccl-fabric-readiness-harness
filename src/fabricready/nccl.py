@@ -34,6 +34,7 @@ class NcclTimer:
     def __init__(self, topo: Topology, timeout_s: float = 120.0, stall_s: float = 15.0) -> None:
         for key, value in RUN_ENV.items():
             os.environ.setdefault(key, value)
+        self._start = time.monotonic()
         self.topo = topo
         self.device = self._start_group(timeout_s)
         self.process = dist.get_rank()
@@ -97,6 +98,12 @@ class NcclTimer:
     def gather(self, records: list[Record]) -> list[list[Record]]:
         return self._all(records)
 
+    def decide(self, make: Callable[[], Any]) -> Any:
+        return self._all(make() if self.process == 0 else None)[0]
+
+    def elapsed_s(self) -> float:
+        return time.monotonic() - self._start
+
     # -- around the run -----------------------------------------------------
 
     def inventory(self) -> list[str]:
@@ -121,10 +128,6 @@ class NcclTimer:
             "world_size": dist.get_world_size(),
             "env": {k: v for k, v in os.environ.items() if k.startswith("NCCL_")},
         }
-
-    def broadcast(self, value: Any) -> Any:
-        """The first process's value, on every process."""
-        return self._all(value)[0]
 
     def close(self) -> None:
         dist.destroy_process_group()

@@ -2,14 +2,14 @@ import pytest
 
 from fabricready import presets
 from fabricready.records import Record, Run, bus_bandwidth, merge_ranks
-from fabricready.schedule import default_schedule
+from fabricready.schedule import fixed_schedule
 
 
 @pytest.mark.parametrize("name", ["small", "fat-tree", "rail-optimised", "rail-only"])
 def test_rounds_do_not_share_gpus_or_uplinks(name: str) -> None:
     topo = presets.build(name)
     ranks = topo.ranks
-    schedule = default_schedule(topo)
+    schedule = fixed_schedule(topo)
     assert len(schedule.pairs) == len(set(schedule.pairs))
     for pairs in schedule.rounds:
         gpus = [r for p in pairs for r in p]
@@ -26,7 +26,7 @@ def test_rounds_do_not_share_gpus_or_uplinks(name: str) -> None:
 def test_every_gpu_is_tested_in_every_class_the_layout_has() -> None:
     topo = presets.rail_optimised(nodes=8, gpus_per_node=8)
     seen: dict[int, set[str | None]] = {}
-    for i, j in default_schedule(topo).pairs:
+    for i, j in fixed_schedule(topo).pairs:
         cls = topo.pair_class(topo.ranks[i], topo.ranks[j])
         seen.setdefault(i, set()).add(cls)
         seen.setdefault(j, set()).add(cls)
