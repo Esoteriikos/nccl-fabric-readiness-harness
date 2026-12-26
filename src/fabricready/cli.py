@@ -1,4 +1,9 @@
-"""Command line entry point. Exit codes: 0 pass, 1 fail, 2 the test could not run."""
+"""Command line entry point.
+
+Exit codes: 0 pass, 1 fail, 2 the test could not run. torchrun turns any failure into 1,
+so behind it the report file tells a failed fabric (verdict "fail") from a failed test (no
+file).
+"""
 
 from __future__ import annotations
 
@@ -13,6 +18,7 @@ import click
 
 from fabricready import __version__, inventory, presets, report
 from fabricready.analysis import Settings
+from fabricready.placement import PlacementError
 from fabricready.records import Run
 from fabricready.runner import run as run_schedule
 from fabricready.schedule import default_schedule
@@ -33,6 +39,10 @@ def load_topology(spec: str) -> Topology:
     if not Path(spec).is_file():
         raise click.BadParameter(f"{spec!r} is neither a preset ({', '.join(PRESETS)}) nor a file")
     return Topology.load(spec)
+
+
+class CannotRun(click.ClickException):
+    exit_code = 2
 
 
 PRESETS = sorted(presets.PRESETS)
@@ -87,11 +97,17 @@ def check(
     try:
         from fabricready.nccl import NcclTimer
     except ImportError as e:
-        raise click.ClickException(f"{e}. Install with: pip install 'fabricready[nccl]'") from None
+        raise CannotRun(f"{e}. In the repository, run: pip install '.[nccl]'") from None
 
     topo = load_topology(spec)
     schedule = default_schedule(topo, repeats, seed)
-    timer = NcclTimer(topo)
+    if json_path and os.environ.get("RANK") == "0":
+        # A report left by an earlier run must not pass for this one's if this one dies.
+        Path(json_path).unlink(missing_ok=True)
+    try:
+        timer = NcclTimer(topo)
+    except PlacementError as e:
+        raise CannotRun(str(e)) from None
     timer.reserve(schedule)
     problems = timer.inventory()
     start = time.monotonic()
@@ -118,7 +134,11 @@ def check(
 @json_option
 def analyse(run_file: str, baseline: str | None, budget: float, json_path: str | None) -> None:
     """Analyse a run saved by `check --save`. Needs no GPU."""
-    sys.exit(0 if _report(Run.load(run_file), baseline, budget, json_path) else 1)
+    try:
+        run = Run.load(run_file)
+    except (ValueError, KeyError, TypeError) as e:
+        raise CannotRun(f"cannot read {run_file}: {e}") from None
+    sys.exit(0 if _report(run, baseline, budget, json_path) else 1)
 
 
 def _report(run: Run, baseline: str | None, budget: float, json_path: str | None) -> bool:

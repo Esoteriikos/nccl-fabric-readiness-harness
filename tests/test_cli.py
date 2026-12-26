@@ -1,10 +1,12 @@
 import json
+import sys
 
 import pytest
 from click.testing import CliRunner
 
 from fabric_model import FabricModel, Fault
 from fabricready.cli import main
+from fabricready.placement import PlacementError
 from fabricready.records import Run
 from fabricready.runner import run
 from trials import fabric
@@ -67,8 +69,28 @@ def test_check_outside_torchrun_says_how_to_start_it(monkeypatch) -> None:
 @pytest.mark.parametrize("spec", ["nowhere.yaml", "small:axb", "small:1x2x3"])
 def test_bad_topology_is_a_usage_error(monkeypatch, spec: str) -> None:
     monkeypatch.setenv("LOCAL_RANK", "0")
-    monkeypatch.setitem(
-        __import__("sys").modules, "fabricready.nccl", type("m", (), {"NcclTimer": None})
-    )
+    monkeypatch.setitem(sys.modules, "fabricready.nccl", type("m", (), {"NcclTimer": None}))
     result = CliRunner().invoke(main, ["check", "-t", spec])
     assert result.exit_code == 2, result.output
+
+
+def test_job_that_does_not_fit_cannot_run_and_leaves_no_old_report(monkeypatch, tmp_path) -> None:
+    def refuse(topo) -> None:
+        raise PlacementError("the job has 2 processes, the topology has 8 GPUs")
+
+    monkeypatch.setenv("LOCAL_RANK", "0")
+    monkeypatch.setenv("RANK", "0")
+    module = type("module", (), {"NcclTimer": staticmethod(refuse)})
+    monkeypatch.setitem(sys.modules, "fabricready.nccl", module)
+    old = tmp_path / "report.json"
+    old.write_text('{"verdict": "pass"}')
+    result = CliRunner().invoke(main, ["check", "-t", "small", "--json", str(old)])
+    assert result.exit_code == 2
+    assert "2 processes" in result.output
+    assert not old.exists()
+
+
+def test_a_file_that_is_not_a_run_cannot_be_analysed(tmp_path) -> None:
+    path = tmp_path / "x.json"
+    path.write_text("{}")
+    assert _analyse(str(path)).exit_code == 2

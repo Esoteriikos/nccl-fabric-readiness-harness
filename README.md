@@ -35,8 +35,9 @@ torchrun --nnodes=4 --nproc-per-node=8 --node-rank=$SLURM_NODEID \
   -m fabricready check --topology fabric.yaml --save run.json --json report.json
 ```
 
-Node 0 prints the report and writes the files. Its exit code is 0 for pass, 1 for fail
-and 2 if the test could not start, so a job prologue can gate on it. A failing report
+Node 0 prints the report and writes the files. Its `torchrun` exits with 0 only if the
+fabric passed, so a job prologue can gate on it. `verdict` in `report.json` is `pass` or
+`fail`, and the file is missing if the test itself could not finish. A failing report
 looks like this (from the timing model in `tests/`, one NIC link at 80 % of its speed):
 
 ```text
