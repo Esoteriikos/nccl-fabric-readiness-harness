@@ -60,6 +60,7 @@ class Topology:
     references: list[str] = field(default_factory=list)
     _adj: dict[str, list[Link]] = field(default_factory=dict, repr=False)
     _joined: dict[tuple[str, str], bool] = field(default_factory=dict, repr=False)
+    _weights: dict[tuple[str, str], dict[str, float]] = field(default_factory=dict, repr=False)
 
     def __post_init__(self) -> None:
         self.rebuild_adjacency()
@@ -67,6 +68,7 @@ class Topology:
     def rebuild_adjacency(self) -> None:
         self._adj = {}
         self._joined = {}
+        self._weights = {}
         for link in self.links.values():
             self._adj.setdefault(link.a, []).append(link)
             self._adj.setdefault(link.b, []).append(link)
@@ -127,6 +129,11 @@ class Topology:
         not know which, so each component gets the share of paths that cross it.
         `<leaf>:uplinks` stands for all spine-facing ports of a leaf together.
         """
+        if (src, dst) not in self._weights:
+            self._weights[src, dst] = self._path_weights(src, dst)
+        return self._weights[src, dst]
+
+    def _path_weights(self, src: str, dst: str) -> dict[str, float]:
         up, n_up = self._count_paths(src, (src, dst))
         down, n_down = self._count_paths(dst, (src, dst))
         if dst not in up:

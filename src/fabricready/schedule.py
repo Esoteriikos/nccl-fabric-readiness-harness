@@ -102,7 +102,7 @@ def pack_rounds(topo: Topology, pairs: list[Pair], seed: int) -> list[tuple[Pair
     return rounds
 
 
-def default_schedule(topo: Topology, repeats: int = 20, seed: int = 0) -> Schedule:
+def default_schedule(topo: Topology, repeats: int = 40, seed: int = 0) -> Schedule:
     pairs = select_pairs(topo, {"intra-node": 7, "same-leaf": 8, "cross-leaf": 4}, seed)
     return Schedule(
         rounds=tuple(pack_rounds(topo, pairs, seed)),
