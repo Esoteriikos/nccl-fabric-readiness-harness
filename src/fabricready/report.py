@@ -24,6 +24,10 @@ class Report:
     def passed(self) -> bool:
         return self.analysis.healthy and not self.run.inventory
 
+    @property
+    def _batches(self) -> int:
+        return max((r.stage for r in self.run.records), default=0)
+
     def to_dict(self) -> dict[str, Any]:
         return {
             "fabricready": __version__,
@@ -44,6 +48,7 @@ class Report:
             "settings": asdict(self.settings),
             "schedule": self.run.schedule,
             "environment": self.run.environment,
+            "follow_up_batches": self._batches,
             "duration_s": self.run.duration_s,
         }
 
@@ -64,13 +69,12 @@ class Report:
         lines += [f"  {_pretty(k):<{width}}  {v:8.1f}" for k, v in a.bandwidth.items()]
         if a.notes:
             lines += ["", "Notes:"] + [f"  {n}" for n in a.notes]
-        s = self.run.schedule
-        if s:
-            lines += [
-                "",
-                f"{s['pairs']} rank pairs in {s['rounds']} rounds, {s['repeats']} repeats,"
-                f" {self.run.duration_s:.1f} s",
-            ]
+        pairs = [r for r in self.run.records if r.pair is not None]
+        lines += [
+            "",
+            f"{len({r.pair for r in pairs})} rank pairs, {len(pairs)} samples,"
+            f" {self._batches} follow-up batches, {self.run.duration_s:.1f} s",
+        ]
         return "\n".join(lines)
 
     def _evidence(self) -> list[str]:

@@ -79,7 +79,8 @@ check* is the NIC port state and rate, which is what `ibstat` shows.
 On 400 healthy runs of the same model it raised no alarm. Reproduce every row with:
 
 ```bash
-uv run python tests/sweep.py results/generated-timings.csv
+uv run python tests/sweep.py run part.csv
+uv run python tests/sweep.py merge results/generated-timings.csv part.csv
 ```
 
 **On a GPU cluster**, each row is one fault put on real hardware and tested three ways. The

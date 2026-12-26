@@ -12,12 +12,16 @@ from __future__ import annotations
 import copy
 import random
 from collections import Counter
+from collections.abc import Callable
 from dataclasses import dataclass
+from typing import TypeVar
 
 from fabricready.inventory import Port, check_node
 from fabricready.records import Record
 from fabricready.schedule import MIB, Pair
 from fabricready.topology import Link, Topology
+
+T = TypeVar("T")
 
 NOISE = 0.03  # log-normal sigma of one sample
 PAIR_SPREAD = 0.01  # lasting difference between healthy pairs
@@ -61,6 +65,7 @@ class FabricModel:
         self.topo = copy.deepcopy(plan)  # as cabled, which may differ from the plan
         self.ranks = plan.ranks
         self.clock_us = 0.0
+        self.pair_us = 0.0  # spent on pair tests
         self.share: dict[str, float] = {}
         self.reported_share: dict[str, float] = {}
         self.retransmit: dict[str, float] = {}
@@ -129,11 +134,19 @@ class FabricModel:
             for name in links & self.down.keys():
                 total += self._outage_us(name, self.clock_us, self.clock_us + total)
             times[i, j] = total / train
-        self.clock_us += max(times.values(), default=0.0) * train + SYNC_US
+        took = max(times.values(), default=0.0) * train + SYNC_US
+        self.clock_us += took
+        self.pair_us += took
         return times
 
     def gather(self, records: list[Record]) -> list[list[Record]]:
         return [records]
+
+    def decide(self, make: Callable[[], T]) -> T:
+        return make()
+
+    def elapsed_s(self) -> float:
+        return self.clock_us / 1e6
 
     # -- the static check, through the product's own code --------------------
 

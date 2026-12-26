@@ -18,10 +18,11 @@ import click
 
 from fabricready import __version__, inventory, presets, report
 from fabricready.analysis import Settings
+from fabricready.follow_up import FollowUp
 from fabricready.placement import PlacementError
 from fabricready.records import Run
 from fabricready.runner import run as run_schedule
-from fabricready.schedule import default_schedule
+from fabricready.schedule import fixed_schedule, screening_schedule
 from fabricready.topology import Topology
 
 
@@ -73,7 +74,23 @@ def main() -> None:
 
 @main.command()
 @topology_option
-@click.option("--repeats", default=40, show_default=True, type=click.IntRange(5))
+@click.option(
+    "--max-seconds",
+    default=10.0,
+    show_default=True,
+    type=click.FloatRange(0, min_open=True),
+    help="Time for the pair tests. Ends sooner once a fault is found and pinned down.",
+)
+@click.option(
+    "--fixed",
+    is_flag=True,
+    help="Decide all pairs beforehand and ignore --max-seconds, so that every run is alike.",
+)
+@click.option(
+    "--repeats",
+    type=click.IntRange(5),
+    help="Samples per pair and round. Default: 10, or 40 with --fixed.",
+)
 @click.option("--seed", default=0, show_default=True, help="Choice and order of rank pairs.")
 @click.option("--save", type=WRITABLE, help="Keep the samples, for `analyse` or as a baseline.")
 @baseline_option
@@ -81,7 +98,9 @@ def main() -> None:
 @json_option
 def check(
     spec: str,
-    repeats: int,
+    max_seconds: float,
+    fixed: bool,
+    repeats: int | None,
     seed: int,
     save: str | None,
     baseline: str | None,
@@ -100,7 +119,12 @@ def check(
         raise CannotRun(f"{e}. In the repository, run: pip install '.[nccl]'") from None
 
     topo = load_topology(spec)
-    schedule = default_schedule(topo, repeats, seed)
+    settings = Settings(budget=budget, sequential=not fixed)
+    if fixed:
+        schedule, follow_up = fixed_schedule(topo, repeats or 40, seed), None
+    else:
+        schedule = screening_schedule(topo, repeats or 10, seed)
+        follow_up = FollowUp(topo, settings, max_seconds, seed)
     if json_path and os.environ.get("RANK") == "0":
         # A report left by an earlier run must not pass for this one's if this one dies.
         Path(json_path).unlink(missing_ok=True)
@@ -111,17 +135,17 @@ def check(
     timer.reserve(schedule)
     problems = timer.inventory()
     start = time.monotonic()
-    records = run_schedule(schedule, timer)
+    records = run_schedule(schedule, timer, follow_up)
     duration = time.monotonic() - start
-    passed: bool | None = None
-    if timer.process == 0:
-        run = Run(
-            topo.to_dict(), records, schedule.describe(), timer.environment(), problems, duration
-        )
+
+    def verdict() -> bool:
+        plan = schedule.describe() | {"max_seconds": None if fixed else max_seconds}
+        run = Run(topo.to_dict(), records, plan, timer.environment(), problems, duration)
         if save:
             run.save(save)
-        passed = _report(run, baseline, budget, json_path)
-    passed = timer.broadcast(passed)
+        return _report(run, baseline, budget, json_path)
+
+    passed = timer.decide(verdict)
     timer.close()
     # torchrun reports any non-zero process as a crash, so only the first one carries the verdict.
     sys.exit(0 if passed or int(os.environ["RANK"]) else 1)
@@ -142,7 +166,8 @@ def analyse(run_file: str, baseline: str | None, budget: float, json_path: str |
 
 
 def _report(run: Run, baseline: str | None, budget: float, json_path: str | None) -> bool:
-    result = report.build(run, Run.load(baseline) if baseline else None, Settings(budget=budget))
+    settings = Settings(budget=budget, sequential=bool(run.schedule.get("max_seconds")))
+    result = report.build(run, Run.load(baseline) if baseline else None, settings)
     click.echo(result.to_text())
     if json_path:
         Path(json_path).write_text(json.dumps(result.to_dict(), indent=2), encoding="utf-8")

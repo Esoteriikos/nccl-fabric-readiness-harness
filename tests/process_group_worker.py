@@ -12,7 +12,7 @@ import torch
 import torch.distributed as dist
 
 from fabricready import cli, nccl
-from fabricready.schedule import PairSize, Schedule, default_schedule
+from fabricready.schedule import PairSize, Schedule, screening_schedule
 from fabricready.topology import Topology
 
 
@@ -30,7 +30,7 @@ class HostTimer(nccl.NcclTimer):
 
 def short_schedule(topo: Topology, repeats: int, seed: int) -> Schedule:
     return replace(
-        default_schedule(topo, repeats, seed),
+        screening_schedule(topo, repeats, seed),
         pair_sizes=(PairSize(4096, 4), PairSize(1 << 20, 1)),
         allreduce_sizes=(1 << 20,),
         alltoall_sizes=(1 << 20,),
@@ -42,5 +42,5 @@ if __name__ == "__main__":
     faulthandler.dump_traceback_later(80)  # shows where a stuck process is
     socket.gethostname = lambda: os.environ["TEST_HOST"]
     nccl.NcclTimer = HostTimer
-    cli.default_schedule = short_schedule
+    cli.screening_schedule = short_schedule
     cli.main(sys.argv[1:])

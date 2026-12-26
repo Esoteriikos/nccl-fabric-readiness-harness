@@ -14,12 +14,13 @@ FORMAT = 1
 class Record:
     """One timed sample. `src` and `dst` are None for a collective."""
 
-    op: str  # "allreduce", "alltoall" or "pair"
+    op: str  # "allreduce", "alltoall", "pair", or "alone" for a pair with the fabric to itself
     size_bytes: int
     repeat: int
     src: int | None
     dst: int | None
     time_us: float  # slowest participant; per exchange for pair tests
+    stage: int = 0  # 0 for the first pass, then 1, 2, ... for follow-up batches
 
     @property
     def pair(self) -> tuple[int, int] | None:
@@ -41,7 +42,7 @@ def merge_ranks(per_rank: list[list[Record]]) -> list[Record]:
     slowest: dict[tuple[Any, ...], Record] = {}
     for records in per_rank:
         for r in records:
-            key = (r.op, r.size_bytes, r.repeat, r.src, r.dst)
+            key = (r.stage, r.op, r.size_bytes, r.repeat, r.src, r.dst)
             if key not in slowest or r.time_us > slowest[key].time_us:
                 slowest[key] = r
     return list(slowest.values())
