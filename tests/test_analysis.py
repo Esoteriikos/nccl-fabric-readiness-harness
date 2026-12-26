@@ -8,6 +8,7 @@ import pytest
 
 from fabric_model import FabricModel, Fault
 from fabricready.analysis import analyse
+from fabricready.evidence import collect, estimate_healthy, pair_classes, pair_times
 from fabricready.runner import run
 from fabricready.stats import holm, hypergeometric_tail, log_mix, t_tail
 from trials import Case, Outcome, fabric, trial
@@ -64,6 +65,16 @@ def test_tolerance_follows_how_much_healthy_pairs_differ(monkeypatch) -> None:
     assert all(0.02 < r.pair_spread < 0.06 for r in results)
     # Healthy pairs here often differ by more than the fixed 5 % tolerance.
     assert sum(not r.healthy for r in results) <= 1
+
+
+def test_a_pair_with_few_samples_gets_more_leeway() -> None:
+    topo, schedule = fabric("rail-optimised", 4, 4, 160)
+    records = run(schedule, FabricModel(topo, [], seed=4))
+    few = sorted({r.pair for r in records if r.pair})[:3]  # keep 10 of their 160 samples
+    times = pair_times(r for r in records if r.pair not in few or r.repeat < 10)
+    seen = collect(topo, times, estimate_healthy(times, pair_classes(topo, {p for _, p in times})))
+    errors = {p: seen.error[64 << 20, p] for p in seen.classes}
+    assert min(errors[p] for p in few) > 1.2 * max(e for p, e in errors.items() if p not in few)
 
 
 def test_one_bad_uplink_is_not_blamed_on_the_whole_leaf() -> None:

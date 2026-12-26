@@ -29,14 +29,17 @@ def hypergeometric_tail(k: int, n: int, slow: int, total: int) -> float:
     def log_choose(a: int, b: int) -> float:
         return math.lgamma(a + 1) - math.lgamma(b + 1) - math.lgamma(a - b + 1)
 
-    log_all = log_choose(total, n)
-    return min(
-        1.0,
-        sum(
-            math.exp(log_choose(slow, i) + log_choose(total - slow, n - i) - log_all)
-            for i in range(k, min(n, slow) + 1)
-        ),
-    )
+    log_first = log_choose(slow, k) + log_choose(total - slow, n - k) - log_choose(total, n)
+    if log_first < -700:  # too small for a float; k is far out on one side
+        return 1.0 if k < n * slow / total else 0.0
+    term = tail = math.exp(log_first)
+    for i in range(k, min(n, slow)):
+        ratio = (slow - i) * (n - i) / ((i + 1) * (total - slow - n + i + 1))
+        term *= ratio
+        tail += term
+        if ratio < 0.5 and term < 1e-17 * tail:
+            break
+    return min(1.0, tail)
 
 
 def quantile(ordered: list[float], q: float) -> float:

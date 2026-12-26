@@ -46,14 +46,39 @@ class Schedule:
         return d
 
 
+def candidate_pairs(topo: Topology, degree: dict[str, int], seed: int) -> dict[str, list[Pair]]:
+    """Rank pairs by class: all of them, or on a large fabric a few times what is needed."""
+    ranks = topo.ranks
+    n = len(ranks)
+    found: dict[str, set[Pair]] = {c: set() for c in CLASSES}
+    if n <= ENUMERATED:
+        for i, j in combinations(range(n), 2):
+            cls = topo.pair_class(ranks[i], ranks[j])
+            if cls is not None:
+                found[cls].add((i, j))
+        return {c: sorted(pairs) for c, pairs in found.items()}
+    rng = random.Random(seed)
+    near: dict[tuple[str, str], list[int]] = {}
+    for r, gpu in enumerate(ranks):
+        near.setdefault(("intra-node", topo.gpus[gpu].node), []).append(r)
+        near.setdefault(("same-leaf", topo.leaf_of(gpu)), []).append(r)
+    for r, gpu in enumerate(ranks):
+        pools = {
+            "intra-node": near["intra-node", topo.gpus[gpu].node],
+            "same-leaf": near["same-leaf", topo.leaf_of(gpu)],
+            "cross-leaf": range(n),
+        }
+        for cls, pool in pools.items():
+            for other in rng.sample(pool, min(len(pool), 4 * degree[cls] + 8)):
+                if other != r and topo.pair_class(gpu, ranks[other]) == cls:
+                    found[cls].add((min(r, other), max(r, other)))
+    return {c: sorted(pairs) for c, pairs in found.items()}
+
+
 def select_pairs(topo: Topology, degree: dict[str, int], seed: int) -> list[Pair]:
     """Seeded choice of rank pairs giving every GPU about `degree[class]` partners per class."""
     ranks = topo.ranks
-    by_class: dict[str, list[Pair]] = {c: [] for c in CLASSES}
-    for i, j in combinations(range(len(ranks)), 2):
-        cls = topo.pair_class(ranks[i], ranks[j])
-        if cls is not None:
-            by_class[cls].append((i, j))
+    by_class = candidate_pairs(topo, degree, seed)
     rng = random.Random(seed)
     chosen: list[Pair] = []
     for cls, pairs in by_class.items():
@@ -72,6 +97,9 @@ def select_pairs(topo: Topology, degree: dict[str, int], seed: int) -> list[Pair
     return sorted(chosen)
 
 
+ENUMERATED = 64  # GPUs up to which all pairs are looked at
+
+
 class Round:
     """Pairs that can run at the same time, filled one by one."""
 
@@ -81,6 +109,10 @@ class Round:
         self._busy: set[object] = set()
         self._network: str | None = None
 
+    @property
+    def full(self) -> bool:
+        return 2 * len(self.pairs) >= len(self.ranks) - 1
+
     def add(self, pair: Pair) -> bool:
         """Take the pair unless it would disturb one taken before.
 
@@ -88,20 +120,15 @@ class Round:
         mix: a NIC cabled to the wrong leaf sends "same-leaf" traffic over the uplinks, and
         would slow the innocent pair that uses them.
         """
-        uses: set[object] = set(pair)
-        if uses & self._busy:
+        if pair[0] in self._busy or pair[1] in self._busy:
             return False
-        a, b = (self.ranks[r] for r in pair)
-        cls = self.topo.pair_class(a, b)
-        if cls != "intra-node" and self._network not in (None, cls):
-            return False
-        if cls == "cross-leaf":
-            uses |= {self.topo.leaf_of(a), self.topo.leaf_of(b)}
-            if uses & self._busy:
-                return False
+        cls, leaves = self.topo.footprint(self.ranks[pair[0]], self.ranks[pair[1]])
         if cls != "intra-node":
+            if self._network not in (None, cls) or not self._busy.isdisjoint(leaves):
+                return False
             self._network = cls
-        self._busy |= uses
+            self._busy.update(leaves)
+        self._busy.update(pair)
         self.pairs.append(pair)
         return True
 
@@ -116,10 +143,23 @@ def pack_rounds(topo: Topology, pairs: list[Pair], seed: int) -> list[tuple[Pair
     random.Random(seed).shuffle(pairs)
     pairs.sort(key=lambda p: PLACING.index(topo.pair_class(ranks[p[0]], ranks[p[1]]) or ""))
     rounds: list[Round] = []
+    # Nothing fits before these rounds: per GPU, per leaf and for each class of pairs.
+    full: dict[object, int] = {}
     for pair in pairs:
-        if not any(r.add(pair) for r in rounds):
+        a, b = (ranks[r] for r in pair)
+        cls, leaves = topo.footprint(a, b)
+        shared: list[object] = [*pair, *leaves]
+        at = max(full.get(key, 0) for key in shared)
+        if cls == "same-leaf":
+            at = max(at, full.setdefault(cls, len(rounds)))  # after those with leaf-crossing pairs
+        while at < len(rounds) and not rounds[at].add(pair):
+            at += 1
+        if at == len(rounds):
             rounds.append(Round(topo, ranks))
-            rounds[-1].add(pair)
+            rounds[at].add(pair)
+        for key in shared:
+            if full.get(key, 0) == at:
+                full[key] = at + 1
     return [tuple(sorted(r.pairs)) for r in rounds]
 
 
