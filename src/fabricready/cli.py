@@ -124,7 +124,7 @@ def check(
         schedule, follow_up = fixed_schedule(topo, repeats or 40, seed), None
     else:
         schedule = screening_schedule(topo, repeats or 10, seed)
-        follow_up = FollowUp(topo, settings, max_seconds, seed)
+        follow_up = FollowUp(topo, schedule, settings, max_seconds, seed)
     if json_path and os.environ.get("RANK") == "0":
         # A report left by an earlier run must not pass for this one's if this one dies.
         Path(json_path).unlink(missing_ok=True)

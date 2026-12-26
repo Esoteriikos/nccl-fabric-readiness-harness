@@ -6,7 +6,7 @@ docs/writeup.md has the reasoning behind each step.
 from __future__ import annotations
 
 import math
-from collections import defaultdict
+from collections import Counter, defaultdict
 from collections.abc import Iterable
 from dataclasses import dataclass, field
 from statistics import median
@@ -15,6 +15,7 @@ from fabricready.evidence import (
     Evidence,
     Group,
     Healthy,
+    Key,
     collect,
     estimate_healthy,
     outliers,
@@ -116,7 +117,10 @@ def analyse(
             if _pair_findings(earlier):
                 result = earlier
                 result.bandwidth, result.pair_spread = latest.bandwidth, latest.pair_spread
-                _explain(topo, result, records, settings)
+                times = pair_times(records)
+                classes = pair_classes(topo, dict.fromkeys(p for _, p in times))
+                healthy = estimate_healthy(times, classes)
+                _explain(result, collect(topo, times, healthy), healthy, records, settings)
                 break
     return result
 
@@ -131,6 +135,7 @@ def look(
     baseline: list[Record] | None,
     settings: Settings,
     final: bool = False,
+    leads: bool = False,
 ) -> Analysis:
     """Test everything measured so far, on every component.
 
@@ -138,12 +143,12 @@ def look(
     threshold early, and a weak one needs all of the data. The earlier looks share the
     rest, 6/(pi k)^2 of it for look k, which sums to one. No component is treated
     differently for having been a suspect before, so choosing what to measure by what was
-    seen does not bias the test.
+    seen does not bias the test. `leads` asks for what to measure next if nothing is found.
     """
     result = Analysis()
     times = pair_times(records)
     classes = pair_classes(topo, dict.fromkeys(p for _, p in times))
-    medians = _medians(records, classes)
+    medians = _medians(records, times, classes)
     for (op, size, cls), time_us in medians.items():
         rate = bus_bandwidth(op, size, time_us, topo.world_size)
         result.bandwidth[_label(op, size, cls)] = round(rate, 3)
@@ -165,10 +170,11 @@ def look(
     result.slow_pairs = _pair_tests(topo.ranks, seen, healthy, budget / 4, settings)
     result.slow_components = _component_tests(seen, healthy, budget / 4, settings)
     result.slow_tails = _tail_tests(seen, budget / 2, settings)
-    _explain(topo, result, records, settings)
+    _explain(result, seen, healthy, records, settings)
 
     if result.healthy:
-        result.leads = _leads(seen, healthy, settings)
+        if leads:
+            result.leads = _leads(seen, healthy, settings)
     elif not result.suspects and slow_classes - {""}:
         result.symptom = "a whole class of paths is slow"
         counts = {p: (int(cls in slow_classes), 1) for p, cls in classes.items()}
@@ -179,7 +185,13 @@ def look(
     return result
 
 
-def _explain(topo: Topology, result: Analysis, records: list[Record], settings: Settings) -> None:
+def _explain(
+    result: Analysis,
+    seen: Evidence,
+    healthy: Healthy,
+    records: list[Record],
+    settings: Settings,
+) -> None:
     """Fill in the symptom and the suspects for whatever the tests found.
 
     Frequent stalls also move the median of a pair with few samples. So once anything is
@@ -192,9 +204,9 @@ def _explain(topo: Topology, result: Analysis, records: list[Record], settings: 
     shifts = [*result.slow_pairs, *result.slow_components]
     if not shifts and not result.slow_tails:
         return
-    times = pair_times(records)
-    healthy = estimate_healthy(times, pair_classes(topo, dict.fromkeys(p for _, p in times)))
-    seen = collect(topo, times | pair_times(records, op="alone"), healthy)
+    alone = pair_times(records, op="alone")
+    if alone:
+        seen = collect(seen.topo, pair_times(records) | alone, healthy)
     sizes = {s.size_bytes for s in shifts}
     largest = max(size for size, _ in seen.jumps)
     lasting = "low bandwidth" if largest in sizes else "high latency"
@@ -226,15 +238,16 @@ def _label(op: str, size: int, cls: str) -> str:
 
 
 def _medians(
-    records: Iterable[Record], classes: dict[Pair, str]
+    records: Iterable[Record], times: dict[Key, list[float]], classes: dict[Pair, str]
 ) -> dict[tuple[str, int, str], float]:
-    times: dict[tuple[str, int, str], list[float]] = defaultdict(list)
+    """Median time per operation, size and class of pairs; the class of a collective is ""."""
+    samples: dict[tuple[str, int, str], list[float]] = defaultdict(list)
     for r in records:
-        if r.op == "alone":
-            continue
-        cls = "" if r.pair is None else classes.get(r.pair, "none")
-        times[r.op, r.size_bytes, cls].append(r.time_us)
-    return {key: median(values) for key, values in times.items()}
+        if r.src is None:
+            samples[r.op, r.size_bytes, ""].append(r.time_us)
+    for (size, pair), values in times.items():
+        samples["pair", size, classes.get(pair, "none")] += values
+    return {key: median(values) for key, values in samples.items()}
 
 
 def _check_classes(
@@ -248,7 +261,7 @@ def _check_classes(
     """Is a whole class slow, which comparing its pairs with each other cannot show?"""
     slow: set[str] = set()
     if baseline is not None:
-        known = _medians(baseline, classes)
+        known = _medians(baseline, pair_times(baseline), classes)
         for key, time_us in medians.items():
             if key in known and time_us > known[key] * (1 + settings.baseline_slack):
                 extra = time_us / known[key] - 1
@@ -287,7 +300,7 @@ def _pair_tests(
     """
     tests: list[tuple[float, SlowPair]] = []
     for (size, p), x in seen.level.items():
-        p_value = t_tail(x / healthy.spread, healthy.freedom)
+        p_value = t_tail(x / seen.error[size, p], healthy.freedom)
         gpus = (ranks[p[0]], ranks[p[1]])
         tests.append((p_value, SlowPair(p, gpus, size, math.expm1(x), p_value)))
     slow = [s for s in holm(tests, budget) if s.slowdown >= settings.min_slowdown]
@@ -324,14 +337,15 @@ def _mean_tests(
     subsets = [pairs]
     if len(kinds) > 1:
         subsets += [[p for p in pairs if seen.classes[p] == cls] for cls in kinds]
-    for size in sorted({size for size, _ in seen.level}):
+    for size in seen.sizes:
         for subset in subsets:
             own = [p for p in subset if (size, p) in seen.level]
             if len(own) < 2:
                 continue
             mean = sum(seen.level[size, p] for p in own) / len(own)
             reference = min(healthy.members[size, seen.classes[p]] for p in own)
-            error = healthy.spread * math.sqrt(1 / len(own) + 2 / reference)
+            own_error = math.sqrt(sum(seen.error[size, p] ** 2 for p in own)) / len(own)
+            error = math.hypot(own_error, healthy.spread * math.sqrt(2 / reference))
             p_value = t_tail(mean / error, healthy.freedom)
             found.append(SlowComponent(names, size, math.expm1(mean), len(own), p_value))
     return found
@@ -346,27 +360,28 @@ def _tail_tests(seen: Evidence, budget: float, settings: Settings) -> list[SlowT
     tests: list[tuple[float, SlowTail]] = []
     for limit in (settings.outlier_slowdown, settings.stall_slowdown):
         counts = outliers(seen.jumps, limit)
+        totals = _totals(counts)
         for g in seen.groups:
-            test = _tail_test(g.names, set(g.weights), counts, limit)
+            test = _tail_test(g, counts, totals, limit)
             if test:
                 tests.append((test.p_value, test))
     return sorted(holm(tests, budget), key=lambda t: t.p_value)
 
 
+def _totals(counts: dict[Pair, tuple[int, int]]) -> tuple[int, int]:
+    return sum(k for k, _ in counts.values()), sum(n for _, n in counts.values())
+
+
 def _tail_test(
-    names: tuple[str, ...],
-    crossing: set[Pair],
-    counts: dict[Pair, tuple[int, int]],
-    limit: float,
+    g: Group, counts: dict[Pair, tuple[int, int]], totals: tuple[int, int], limit: float
 ) -> SlowTail | None:
-    k = sum(counts[p][0] for p in crossing)
-    n = sum(counts[p][1] for p in crossing)
-    all_slow = sum(slow for slow, _ in counts.values())
-    total = sum(samples for _, samples in counts.values())
+    all_slow, total = totals
+    k = sum(counts[p][0] for p in g.weights)
+    n = sum(counts[p][1] for p in g.weights)
     if not 0 < n < total:
         return None
     p_value = hypergeometric_tail(k, n, all_slow, total)
-    return SlowTail(names, limit, n, k, (all_slow - k) / (total - n), p_value)
+    return SlowTail(g.names, limit, n, k, (all_slow - k) / (total - n), p_value)
 
 
 # -- which component explains it --------------------------------------------
@@ -390,23 +405,25 @@ def _score_shift(seen: Evidence, healthy: Healthy, settings: Settings) -> list[S
 
     spread, level, classes = healthy.spread, seen.level, seen.classes
     odd = 0.01 * 0.25  # one pair in a hundred, anywhere over a wide range
-    sound_density = {key: 0.99 * density(v, 0, spread) + odd for key, v in level.items()}
-    sizes = sorted({size for size, _ in level})
+    sound_density = {key: 0.99 * density(v, 0, seen.error[key]) + odd for key, v in level.items()}
+    sizes = seen.sizes
     least = math.log1p(settings.min_component_slowdown)
     ranked: list[Suspect] = []
     for g in seen.groups:
-        parts: dict[tuple[int, str], list[tuple[float, float, float]]] = defaultdict(list)
+        parts: dict[tuple[int, str], list[tuple[float, float, float, float]]] = defaultdict(list)
         slow: set[Pair] = set()
         for p, w in g.weights.items():
             for size in sizes:
                 v = level.get((size, p))
                 if v is not None:
-                    parts[size, classes[p]].append((w, v, sound_density[size, p]))
-                    if v > 3 * spread:
+                    parts[size, classes[p]].append(
+                        (w, v, seen.error[size, p], sound_density[size, p])
+                    )
+                    if v > 3 * seen.error[size, p]:
                         slow.add(p)
         fits: dict[tuple[int, str], tuple[float, float]] = {}  # evidence, shift
         for key, part in parts.items():
-            values = sorted(v for _, v, _ in part)
+            values = sorted(v for _, v, _, _ in part)
             above = [v for v in values if v > 2 * spread]
             shifts = {sum(values) / len(values)}
             if above:
@@ -414,9 +431,9 @@ def _score_shift(seen: Evidence, healthy: Healthy, settings: Settings) -> list[S
             for shift in shifts:
                 if shift < least:
                     continue
-                around = math.hypot(spread, 0.1 * shift)
                 total = -FITTED
-                for w, v, sound in part:
+                for w, v, error, sound in part:
+                    around = math.hypot(error, 0.1 * shift)
                     ratio = (0.99 * density(v, shift, around) + odd) / sound
                     total += math.log(w * 0.98 * ratio + 1 - w * 0.98)
                 if total > fits.get(key, (0.0, 0.0))[0]:
@@ -446,8 +463,7 @@ def _score_counts(groups: list[Group], counts: dict[Pair, tuple[int, int]]) -> l
     lower one. Both rates are fitted per component. The score is relative to one rate for
     all pairs.
     """
-    all_slow = sum(k for k, _ in counts.values())
-    all_samples = sum(m for _, m in counts.values())
+    all_slow, all_samples = _totals(counts)
     if all_slow in (0, all_samples):
         level = 0.0
     else:
@@ -459,6 +475,7 @@ def _score_counts(groups: list[Group], counts: dict[Pair, tuple[int, int]]) -> l
         k_in = sum(k for _, k, _ in crossing)
         if k_in == 0:
             continue
+        alike = Counter(crossing)  # many pairs have the same counts
         k_out, m_out = all_slow - k_in, all_samples - sum(m for _, _, m in crossing)
         q0 = min(0.99, (k_out + 0.5) / (m_out + 1))
         outside = k_out * math.log(q0) + (m_out - k_out) * math.log(1 - q0)
@@ -467,10 +484,10 @@ def _score_counts(groups: list[Group], counts: dict[Pair, tuple[int, int]]) -> l
             if q1 <= q0:
                 continue
             total = outside + 2 * math.log(q1)
-            for w, k, m in crossing:
+            for (w, k, m), pairs in alike.items():
                 hit = k * math.log(q1) + (m - k) * math.log(1 - q1)
                 miss = k * math.log(q0) + (m - k) * math.log(1 - q0)
-                total += log_mix(w, hit, miss)
+                total += pairs * log_mix(w, hit, miss)
             best = max(best, total)
         if best > -math.inf:
             touched = sum(k > 0 for _, k, _ in crossing)

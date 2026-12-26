@@ -11,11 +11,12 @@ from fabricready.analysis import Settings, look
 from fabricready.evidence import collect, estimate_healthy, pair_classes, pair_times
 from fabricready.records import Record
 from fabricready.runner import Batch
-from fabricready.schedule import Pair, Round
+from fabricready.schedule import Pair, Round, Schedule
 from fabricready.topology import Topology
 
 ROUNDS = 6  # per batch, at the suspects, and as many over the whole fabric
-GROWTH = 8  # or this fraction of all rounds so far, so that long runs have few batches
+GROWTH = 4  # or this fraction of all rounds so far, so that planning stays a small part
+SHORTEST = 3  # rounds; a smaller last batch is not worth planning
 ALONE = 16  # slow pairs to run again one at a time
 SHARED = 0.25  # log slowdown above which a slow pair may have been sharing a link
 LEADS = 4  # how many leads to follow at once
@@ -31,13 +32,18 @@ class FollowUp:
     """
 
     def __init__(
-        self, topo: Topology, settings: Settings, max_seconds: float, seed: int = 0
+        self,
+        topo: Topology,
+        schedule: Schedule,
+        settings: Settings,
+        max_seconds: float,
+        seed: int = 0,
     ) -> None:
         self.topo, self.settings, self.max_seconds = topo, settings, max_seconds
         self.rng = random.Random(seed)
         self._last_call = 0.0
         self._planned = 0
-        self._total = 0
+        self._total = len(schedule.rounds)
         self._rounds_per_s: float | None = None
 
     def __call__(self, records: list[Record], elapsed_s: float) -> Batch | None:
@@ -47,7 +53,7 @@ class FollowUp:
         self._last_call = elapsed_s
         left_s = self.max_seconds - elapsed_s
         most = math.inf if self._rounds_per_s is None else int(left_s * self._rounds_per_s)
-        if left_s <= 0 or most < 1:
+        if left_s <= 0 or most < SHORTEST:
             return None
         batch = self._next(records)
         if batch is None:
@@ -58,7 +64,7 @@ class FollowUp:
         return Batch(rounds, batch.op)
 
     def _next(self, records: list[Record]) -> Batch | None:
-        result = look(self.topo, records, None, self.settings)
+        result = look(self.topo, records, None, self.settings, leads=True)
         if result.healthy:
             leads = [s.components[0] for s in result.leads[:LEADS]]
             return self._plan(leads, True, records)
@@ -148,7 +154,7 @@ def _take(into: Round, queue: list[tuple], most: int) -> None:
     """Add up to `most` pairs that fit, best first, and mark them as used."""
     queue.sort()
     for i, entry in enumerate(queue):
-        if most == 0:
+        if most == 0 or into.full:
             break
         if into.add(entry[-1]):
             queue[i] = (True, *entry[1:])

@@ -174,7 +174,7 @@ class FabricModel:
         """Links crossed and the end each is entered from, which gives the direction."""
         if flow not in self.routes:
             src, dst = self.ranks[flow[0]], self.ranks[flow[1]]
-            dist, _ = self.topo._count_paths(dst, (src, dst))
+            dist, _ = self.topo._count_paths(dst, (src, dst), goal=src)
             route, v = [], src
             while v != dst:
                 nearer = [

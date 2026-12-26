@@ -1,0 +1,21 @@
+# Planning and analysis time up to 1024 ranks. Started by hand; the CSV is an artifact.
+name: load
+
+on:
+  workflow_dispatch:
+
+jobs:
+  load:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v5
+      - uses: astral-sh/setup-uv@v7
+        with:
+          python-version: "3.13"
+      - run: uv sync --locked --group dev
+      - run: uv run python tests/load.py analysis-load.csv
+      - uses: actions/upload-artifact@v4
+        with:
+          name: analysis-load
+          path: analysis-load.csv

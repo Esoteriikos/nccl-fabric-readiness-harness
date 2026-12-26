@@ -72,7 +72,7 @@ def trial(
     model = FabricModel(topo, [fault] if fault else [], seed)
     settings = Settings(sequential=adaptive)
     planning = 0.0
-    planner = FollowUp(topo, settings, follow_up_seconds, seed) if adaptive else None
+    planner = FollowUp(topo, schedule, settings, follow_up_seconds, seed) if adaptive else None
 
     def follow_up(records, elapsed_s):
         nonlocal planning

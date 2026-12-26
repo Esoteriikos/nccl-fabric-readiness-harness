@@ -15,9 +15,8 @@ def follow_up_run(faults: list[Fault], seconds: float = 2.0, seed: int = 0):
     topo = presets.build("rail-optimised", nodes=4, gpus_per_node=4)
     settings = Settings(sequential=True)
     model = FabricModel(topo, faults, seed)
-    records = run(
-        screening_schedule(topo, seed=seed), model, FollowUp(topo, settings, seconds, seed)
-    )
+    schedule = screening_schedule(topo, seed=seed)
+    records = run(schedule, model, FollowUp(topo, schedule, settings, seconds, seed))
     return topo, model, records, analyse(topo, records, settings=settings)
 
 
