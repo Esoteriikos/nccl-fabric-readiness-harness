@@ -8,8 +8,17 @@ From the roadmap in `Github_Updates/github-roadmap.md`. Standards in `Github_Upd
 
 ## Status
 
-Level 0. Topology description and presets are in. The runner, analysis and report are
-being built. The NCCL path has not been executed on GPUs yet.
+Level 1: the code is complete, and the NCCL path has not been executed on GPUs yet.
+
+What has been checked, on a machine without GPUs:
+
+- `check` runs end to end across four processes with the CUDA calls and the process
+  group replaced (`tests/test_process_group.py`).
+- The analysis finds and names injected faults in generated timings at the rates asserted
+  in `tests/test_analysis.py`.
+
+What only a GPU cluster can check: NCCL timings and their noise, whether 40 repeats are
+enough on real links, and every row of the results table in the README.
 
 ## The question
 
