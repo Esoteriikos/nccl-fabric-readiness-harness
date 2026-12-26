@@ -1,76 +1,77 @@
-"""The row the runner records for every operation, and how it is stored."""
+"""What a run measures, and the file it is saved to."""
 
 from __future__ import annotations
 
-import csv
 import json
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, field
 from pathlib import Path
 from typing import Any
+
+FORMAT = 1
 
 
 @dataclass(frozen=True)
 class Record:
-    op: str  # "allreduce" | "alltoall" | "p2p"
-    size_bytes: int  # per-rank buffer size for collectives, message size for p2p
+    """One timed sample. `src` and `dst` are None for a collective."""
+
+    op: str  # "allreduce", "alltoall" or "pair"
+    size_bytes: int
     repeat: int
-    src: int | None  # rank, None for a whole-collective row
+    src: int | None
     dst: int | None
-    time_us: float
-    algbw_gbps: float  # bytes moved by this row / time, in GB/s
-    busbw_gbps: float  # nccl-tests bus bandwidth; equals algbw for p2p rows
+    time_us: float  # slowest participant; per exchange for pair tests
 
     @property
     def pair(self) -> tuple[int, int] | None:
-        if self.src is None or self.dst is None:
-            return None
-        return (self.src, self.dst)
-
-    def to_dict(self) -> dict[str, Any]:
-        return asdict(self)
+        return None if self.src is None or self.dst is None else (self.src, self.dst)
 
 
-def busbw_factor(op: str, world_size: int) -> float:
-    """nccl-tests convention: bus bandwidth relative to algorithm bandwidth."""
+def bus_bandwidth(op: str, size_bytes: int, time_us: float, world_size: int) -> float:
+    """GB/s, with the nccl-tests definition of bus bandwidth for collectives.
+
+    For a pair it is the rate in each direction.
+    """
     n = world_size
-    if op == "allreduce":
-        return 2.0 * (n - 1) / n
-    if op == "alltoall":
-        return (n - 1) / n
-    return 1.0
+    factor = {"allreduce": 2 * (n - 1) / n, "alltoall": (n - 1) / n}.get(op, 1.0)
+    return size_bytes / time_us / 1e3 * factor
 
 
-def write_records(records: list[Record], path: str | Path) -> None:
-    path = Path(path)
-    if path.suffix == ".csv":
-        with path.open("w", newline="", encoding="utf-8") as fh:
-            writer = csv.DictWriter(fh, fieldnames=list(Record.__dataclass_fields__))
-            writer.writeheader()
-            for r in records:
-                writer.writerow(r.to_dict())
-    else:
-        path.write_text(json.dumps([r.to_dict() for r in records], indent=1), encoding="utf-8")
+def merge_ranks(per_rank: list[list[Record]]) -> list[Record]:
+    """Combine what each rank timed: the slowest rank decides how long a sample took."""
+    slowest: dict[tuple[Any, ...], Record] = {}
+    for records in per_rank:
+        for r in records:
+            key = (r.op, r.size_bytes, r.repeat, r.src, r.dst)
+            if key not in slowest or r.time_us > slowest[key].time_us:
+                slowest[key] = r
+    return list(slowest.values())
 
 
-def read_records(path: str | Path) -> list[Record]:
-    path = Path(path)
-    if path.suffix == ".csv":
-        with path.open(encoding="utf-8") as fh:
-            rows = list(csv.DictReader(fh))
-    else:
-        rows = json.loads(path.read_text(encoding="utf-8"))
-    out: list[Record] = []
-    for row in rows:
-        out.append(
-            Record(
-                op=row["op"],
-                size_bytes=int(row["size_bytes"]),
-                repeat=int(row["repeat"]),
-                src=None if row["src"] in (None, "", "None") else int(row["src"]),
-                dst=None if row["dst"] in (None, "", "None") else int(row["dst"]),
-                time_us=float(row["time_us"]),
-                algbw_gbps=float(row["algbw_gbps"]),
-                busbw_gbps=float(row["busbw_gbps"]),
-            )
-        )
-    return out
+@dataclass
+class Run:
+    """A recorded run: the samples plus what is needed to analyse them later."""
+
+    topology: dict[str, Any]
+    records: list[Record]
+    schedule: dict[str, Any] = field(default_factory=dict)
+    environment: dict[str, Any] = field(default_factory=dict)
+    inventory: list[str] = field(default_factory=list)  # static check problems
+    duration_s: float = 0.0
+
+    def save(self, path: str | Path) -> None:
+        d = asdict(self)
+        columns = list(Record.__dataclass_fields__)
+        d["records"] = {
+            "columns": columns,
+            "rows": [[getattr(r, c) for c in columns] for r in self.records],
+        }
+        Path(path).write_text(json.dumps({"format": FORMAT, **d}), encoding="utf-8")
+
+    @classmethod
+    def load(cls, path: str | Path) -> Run:
+        d = json.loads(Path(path).read_text(encoding="utf-8"))
+        if d.pop("format", None) != FORMAT:
+            raise ValueError(f"{path} is not a fabricready run file of format {FORMAT}")
+        table = d.pop("records")
+        rows = [Record(**dict(zip(table["columns"], row, strict=True))) for row in table["rows"]]
+        return cls(records=rows, **d)

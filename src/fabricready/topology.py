@@ -1,14 +1,13 @@
 """Topology: nodes, GPUs, NICs, switches and links, loaded from YAML.
 
-A topology is an undirected graph. Vertices are GPUs, NICs and switches; edges
-are links with a class, a nominal bandwidth, a latency, an admin state and a
-negotiated speed. Paths are shortest paths by hop count; among equal-cost
-paths one is chosen by a deterministic hash of the rank pair (ECMP).
+A topology is an undirected graph. Vertices are GPUs, NICs and switches; edges are
+links with a class, a nominal bandwidth and a latency. Traffic takes a shortest path
+by hop count and never passes through a third GPU. When several shortest paths exist
+the fabric picks one and the endpoints do not know which.
 """
 
 from __future__ import annotations
 
-import hashlib
 from collections import deque
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -16,7 +15,7 @@ from typing import Any
 
 import yaml
 
-LinkClass = str  # "nvlink" | "nic-leaf" | "leaf-spine" | "pcie"
+LinkClass = str  # "nvlink", "pcie", "nic-leaf" or "leaf-spine"
 
 
 @dataclass
@@ -27,12 +26,7 @@ class Link:
     link_class: LinkClass
     bandwidth_gbps: float  # nominal, in GB/s (bytes), not Gbit/s
     latency_us: float
-    up: bool = True
-    negotiated_gbps: float | None = None  # None means equal to nominal
-
-    @property
-    def speed_gbps(self) -> float:
-        return self.bandwidth_gbps if self.negotiated_gbps is None else self.negotiated_gbps
+    up: bool = True  # set false in the file for a link known to be out of service
 
     def other(self, vertex: str) -> str:
         return self.b if vertex == self.a else self.a
@@ -60,16 +54,19 @@ class Topology:
     nics: set[str]
     switches: dict[str, Switch]
     links: dict[str, Link]
-    expected_neighbours: dict[str, str] = field(default_factory=dict)
+    hosts: dict[str, str] = field(default_factory=dict)  # node -> hostname
+    nic_devices: dict[str, str] = field(default_factory=dict)  # NIC -> mlx5_0, ...
     description: str = ""
     references: list[str] = field(default_factory=list)
     _adj: dict[str, list[Link]] = field(default_factory=dict, repr=False)
+    _joined: dict[tuple[str, str], bool] = field(default_factory=dict, repr=False)
 
     def __post_init__(self) -> None:
-        self._rebuild_adjacency()
+        self.rebuild_adjacency()
 
-    def _rebuild_adjacency(self) -> None:
+    def rebuild_adjacency(self) -> None:
         self._adj = {}
+        self._joined = {}
         for link in self.links.values():
             self._adj.setdefault(link.a, []).append(link)
             self._adj.setdefault(link.b, []).append(link)
@@ -79,167 +76,94 @@ class Topology:
     # -- ranks ------------------------------------------------------------
 
     @property
+    def nodes(self) -> list[str]:
+        """Node names in the order the topology file declares them."""
+        return list(dict.fromkeys(g.node for g in self.gpus.values()))
+
+    @property
     def ranks(self) -> list[str]:
-        """GPU names ordered by node then index: rank i is ranks[i]."""
-        return sorted(self.gpus, key=lambda g: (self.gpus[g].node, self.gpus[g].index))
+        """GPU names by node, then index. Rank i of a torchrun job is ranks[i]."""
+        order = {node: i for i, node in enumerate(self.nodes)}
+        return sorted(self.gpus, key=lambda g: (order[self.gpus[g].node], self.gpus[g].index))
 
     @property
     def world_size(self) -> int:
         return len(self.gpus)
-
-    def rank_of(self, gpu: str) -> int:
-        return self.ranks.index(gpu)
 
     # -- paths ------------------------------------------------------------
 
     def links_at(self, vertex: str, *, only_up: bool = True) -> list[Link]:
         return [lk for lk in self._adj.get(vertex, []) if lk.up or not only_up]
 
-    def path(self, src: str, dst: str, salt: str = "") -> list[Link] | None:
-        """Shortest path from src to dst as a list of links, or None if unreachable.
-
-        A path never forwards through a third GPU unless nothing else connects the
-        two (rail-only fabrics), which is how NCCL point-to-point traffic behaves.
-        Among equal-cost next hops the choice is a deterministic hash of
-        (src, dst, salt), which stands in for ECMP hashing of a flow.
-        """
-        if src == dst:
-            return []
-        found = self._path(src, dst, salt, transit_gpus=False)
-        if found is None:
-            found = self._path(src, dst, salt, transit_gpus=True)
-        return found
-
-    def _transit_ok(self, v: str, src: str, dst: str, transit_gpus: bool) -> bool:
-        return transit_gpus or v in (src, dst) or v not in self.gpus
-
-    def _path(self, src: str, dst: str, salt: str, transit_gpus: bool) -> list[Link] | None:
-        # BFS from dst gives the distance of every vertex to dst.
-        dist: dict[str, int] = {dst: 0}
-        queue = deque([dst])
-        while queue:
-            v = queue.popleft()
-            if not self._transit_ok(v, src, dst, transit_gpus) and v != dst:
-                continue
-            for lk in self.links_at(v):
-                w = lk.other(v)
-                if w not in dist:
-                    dist[w] = dist[v] + 1
-                    queue.append(w)
-        if src not in dist:
-            return None
-        # Walk from src towards dst, hashing among equal-cost candidates.
-        path: list[Link] = []
-        v = src
-        while v != dst:
-            candidates = sorted(
-                (lk for lk in self.links_at(v) if dist.get(lk.other(v), 1 << 30) == dist[v] - 1),
-                key=lambda lk: lk.name,
-            )
-            if not candidates:
-                return None
-            if len(candidates) == 1:
-                chosen = candidates[0]
-            else:
-                h = hashlib.blake2b(f"{src}|{dst}|{salt}|{v}".encode(), digest_size=8).digest()
-                chosen = candidates[int.from_bytes(h, "big") % len(candidates)]
-            path.append(chosen)
-            v = chosen.other(v)
-        return path
-
-    def all_paths_links(self, src: str, dst: str) -> set[str]:
-        """Names of every link that lies on some shortest path from src to dst."""
-        if src == dst:
-            return set()
-        dist_from_src = self._bfs(src, avoid_gpus_except=(src, dst))
-        dist_from_dst = self._bfs(dst, avoid_gpus_except=(src, dst))
-        if dst not in dist_from_src:
-            dist_from_src = self._bfs(src)
-            dist_from_dst = self._bfs(dst)
-        if dst not in dist_from_src:
-            return set()
-        d = dist_from_src[dst]
-        return {
-            lk.name
-            for lk in self.links.values()
-            if lk.up
-            and (
-                dist_from_src.get(lk.a, 1 << 30) + 1 + dist_from_dst.get(lk.b, 1 << 30) == d
-                or dist_from_src.get(lk.b, 1 << 30) + 1 + dist_from_dst.get(lk.a, 1 << 30) == d
-            )
-        }
-
-    def _bfs(self, start: str, avoid_gpus_except: tuple[str, ...] = ()) -> dict[str, int]:
-        dist = {start: 0}
-        queue = deque([start])
-        while queue:
-            v = queue.popleft()
-            if avoid_gpus_except and v in self.gpus and v not in avoid_gpus_except:
-                continue
-            for lk in self.links_at(v):
-                w = lk.other(v)
-                if w not in dist:
-                    dist[w] = dist[v] + 1
-                    queue.append(w)
-        return dist
-
-    def path_components(self, path: list[Link]) -> list[str]:
-        """Links and switches crossed by a path, in order, link names and switch names."""
-        comps: list[str] = []
-        for lk in path:
-            comps.append(lk.name)
-            for end in (lk.a, lk.b):
-                if end in self.switches and end not in comps:
-                    comps.append(end)
-        return comps
-
-    def bottleneck_class(self, path: list[Link]) -> LinkClass:
-        """Class of the slowest link on the path; "local" for an empty path."""
-        if not path:
-            return "local"
-        return min(path, key=lambda lk: lk.speed_gbps).link_class
-
     def same_node(self, a: str, b: str) -> bool:
         return self.gpus[a].node == self.gpus[b].node
 
-    def same_rail(self, a: str, b: str) -> bool:
-        return self.gpus[a].index == self.gpus[b].index and not self.same_node(a, b)
+    def leaf_of(self, gpu: str) -> str:
+        nic = self.gpus[gpu].nic
+        for lk in self.links_at(nic, only_up=False):
+            if lk.link_class == "nic-leaf":
+                return lk.other(nic)
+        raise ValueError(f"{nic} has no link to a leaf switch")
 
-    # -- mutation (used by the fault model) --------------------------------
+    def pair_class(self, a: str, b: str) -> str | None:
+        """Which kind of path joins two GPUs; pairs are only compared within a kind.
 
-    def rewire(self, link_name: str, old_end: str, new_end: str) -> None:
-        lk = self.links[link_name]
-        if lk.a == old_end:
-            lk.a = new_end
-        elif lk.b == old_end:
-            lk.b = new_end
-        else:
-            raise ValueError(f"{old_end} is not an end of {link_name}")
-        self._rebuild_adjacency()
+        "intra-node", "same-leaf" or "cross-leaf". None when the only route passes
+        through a third GPU, which NCCL send/recv does not use.
+        """
+        if self.same_node(a, b):
+            return "intra-node"
+        leaves = (self.leaf_of(a), self.leaf_of(b))
+        if leaves[0] == leaves[1]:
+            return "same-leaf"
+        if leaves not in self._joined:
+            self._joined[leaves] = leaves[1] in self._count_paths(leaves[0], ("", ""))[0]
+        return "cross-leaf" if self._joined[leaves] else None
 
-    def copy(self) -> Topology:
-        import copy
+    def path_weights(self, src: str, dst: str) -> dict[str, float]:
+        """Chance that a flow crosses each link, NIC and switch on its way.
 
-        return copy.deepcopy(self)
+        The fabric picks one of the equal-cost shortest paths and the endpoints do
+        not know which, so each component gets the share of paths that cross it.
+        `<leaf>:uplinks` stands for all spine-facing ports of a leaf together.
+        """
+        up, n_up = self._count_paths(src, (src, dst))
+        down, n_down = self._count_paths(dst, (src, dst))
+        if dst not in up:
+            return {}
+        total, length = n_up[dst], up[dst]
+        weights: dict[str, float] = {}
+        for v in up:
+            if v not in self.gpus and v in down and up[v] + down[v] == length:
+                weights[v] = n_up[v] * n_down[v] / total
+                for lk in self.links_at(v):
+                    w = lk.other(v)
+                    for near, far in ((v, w), (w, v)):
+                        if near in up and far in down and up[near] + 1 + down[far] == length:
+                            weights[lk.name] = n_up[near] * n_down[far] / total
+                            if lk.link_class == "leaf-spine":
+                                leaf = near if self.switches[near].tier == "leaf" else far
+                                weights[f"{leaf}:uplinks"] = 1.0
+        return weights
 
-    # -- static checks (the baseline) --------------------------------------
-
-    def static_check(self) -> list[str]:
-        """What ibdiagnet/ethtool would report: down links, speed mismatches, bad cabling."""
-        problems: list[str] = []
-        for lk in self.links.values():
-            if not lk.up:
-                problems.append(f"{lk.name}: link down")
-            elif lk.negotiated_gbps is not None and lk.negotiated_gbps < lk.bandwidth_gbps:
-                problems.append(
-                    f"{lk.name}: negotiated {lk.negotiated_gbps:g} GB/s,"
-                    f" expected {lk.bandwidth_gbps:g} GB/s"
-                )
-        for port, expected in self.expected_neighbours.items():
-            actual = {lk.other(port) for lk in self.links_at(port, only_up=False)}
-            if expected not in actual:
-                problems.append(f"{port}: cabled to {sorted(actual)}, plan says {expected}")
-        return problems
+    def _count_paths(
+        self, start: str, ends: tuple[str, str]
+    ) -> tuple[dict[str, int], dict[str, int]]:
+        """BFS distance and number of shortest paths from start, never through a third GPU."""
+        dist, count = {start: 0}, {start: 1}
+        queue = deque([start])
+        while queue:
+            v = queue.popleft()
+            if v in self.gpus and v not in ends:
+                continue
+            for lk in self.links_at(v):
+                w = lk.other(v)
+                if w not in dist:
+                    dist[w], count[w] = dist[v] + 1, 0
+                    queue.append(w)
+                if dist[w] == dist[v] + 1:
+                    count[w] += count[v]
+        return dist, count
 
     # -- serialisation -------------------------------------------------------
 
@@ -265,11 +189,11 @@ class Topology:
                     "bandwidth_gbps": lk.bandwidth_gbps,
                     "latency_us": lk.latency_us,
                     "up": lk.up,
-                    "negotiated_gbps": lk.negotiated_gbps,
                 }
                 for lk in self.links.values()
             ],
-            "expected_neighbours": dict(self.expected_neighbours),
+            "hosts": dict(self.hosts),
+            "nic_devices": dict(self.nic_devices),
         }
 
     @classmethod
@@ -287,7 +211,6 @@ class Topology:
                 bandwidth_gbps=float(lk["bandwidth_gbps"]),
                 latency_us=float(lk["latency_us"]),
                 up=bool(lk.get("up", True)),
-                negotiated_gbps=lk.get("negotiated_gbps"),
             )
             for lk in d["links"]
         }
@@ -298,7 +221,8 @@ class Topology:
             nics=nics,
             switches=switches,
             links=links,
-            expected_neighbours=dict(d.get("expected_neighbours", {})),
+            hosts=dict(d.get("hosts") or {}),
+            nic_devices=dict(d.get("nic_devices") or {}),
             description=d.get("description", ""),
             references=list(d.get("references", [])),
         )
