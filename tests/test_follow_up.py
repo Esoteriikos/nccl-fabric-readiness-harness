@@ -1,3 +1,4 @@
+from dataclasses import replace
 from statistics import mean
 
 import pytest
@@ -7,7 +8,7 @@ from fabricready import presets
 from fabricready.analysis import Settings, analyse
 from fabricready.follow_up import FollowUp, information
 from fabricready.runner import run
-from fabricready.schedule import screening_schedule
+from fabricready.schedule import MIB, PairSize, screening_schedule
 from trials import Case, trial
 
 
@@ -56,3 +57,13 @@ def test_follow_up_finds_more_than_a_fixed_schedule_of_the_same_length() -> None
     adaptive = [trial(case, seed, repeats=10, follow_up_seconds=0.9)[0] for seed in range(12)]
     assert mean(o.test_seconds for o in adaptive) <= 1.05 * mean(o.test_seconds for o in fixed)
     assert sum(o.localised for o in adaptive) > sum(o.localised for o in fixed)
+
+
+def test_one_slow_nic_is_found_among_1024_ranks() -> None:
+    topo = presets.build("rail-optimised", nodes=128, gpus_per_node=8)
+    schedule = replace(screening_schedule(topo, repeats=5), pair_sizes=(PairSize(64 * MIB, 1),))
+    model = FabricModel(topo, [Fault("degraded", "n77-nic6--leaf6", 0.8)], seed=2)
+    settings = Settings(sequential=True)
+    planner = FollowUp(topo, schedule, settings, max_seconds=60)
+    result = analyse(topo, run(schedule, model, planner), settings=settings)
+    assert "n77-nic6--leaf6" in result.suspects[0].components

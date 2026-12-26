@@ -24,6 +24,8 @@ def start(tmp_path: Path, *options: str, **last_process: str) -> list[subprocess
     topo = presets.build("small", nodes=2, gpus_per_node=2)
     for link in topo.links.values():
         link.bandwidth_gbps = 0.001  # slow enough for any host to reach
+    # Some CI hosts have a real mlx5_0.
+    topo.nic_devices = {nic: f"absent_{i}" for i, nic in enumerate(topo.nic_devices)}
     (tmp_path / "topology.yaml").write_text(topo.to_yaml(), encoding="utf-8")
     args = ["check", "-t", str(tmp_path / "topology.yaml"), "--json", str(tmp_path / "report.json")]
     args += ["--repeats", "5", *options]
