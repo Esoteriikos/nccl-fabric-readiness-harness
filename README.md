@@ -1,19 +1,6 @@
 # nccl-fabric-readiness-harness
 
-NCCL and RoCE test runner, InfiniBand fault model, link regressions caught against static checks
+A short NCCL test that runs before a training job and answers: is the GPU network
+fabric healthy, and if not, which link or switch is at fault?
 
-**Status:** Level 0 of 4 (scaffold only, nothing runs yet). Backlog in the project roadmap.
-
-See `PLAN.md` for scope, levels and what done means.
-
-## Quickstart
-
-Not yet.
-
-## Results
-
-None yet.
-
-## Limits
-
-Nothing is built.
+See `PLAN.md` for the design.

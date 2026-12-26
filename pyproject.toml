@@ -20,6 +20,9 @@ dependencies = [
   "pyyaml>=6.0",
 ]
 
+[project.optional-dependencies]
+nccl = ["torch>=2.6", "numpy>=1.26"]
+
 [project.urls]
 Homepage = "https://github.com/Esoteriikos/nccl-fabric-readiness-harness"
 
@@ -31,21 +34,6 @@ dev = [
   "pytest>=8.0",
   "ruff>=0.8",
 ]
-gloo = [
-  "torch>=2.6",
-  "numpy>=1.26",
-]
-
-[tool.uv]
-default-groups = ["dev"]
-
-[[tool.uv.index]]
-name = "pytorch-cpu"
-url = "https://download.pytorch.org/whl/cpu"
-explicit = true
-
-[tool.uv.sources]
-torch = { index = "pytorch-cpu" }
 
 [build-system]
 requires = ["hatchling"]
@@ -66,5 +54,5 @@ select = ["E", "F", "I", "UP", "B", "SIM"]
 testpaths = ["tests"]
 addopts = "-q"
 markers = [
-  "gloo: needs torch; runs real collectives between local processes",
+  "gpu: runs NCCL on the local GPUs",
 ]
