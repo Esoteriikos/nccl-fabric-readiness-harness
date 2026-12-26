@@ -134,8 +134,8 @@ over NVLink to the GPU that owns the destination rail, and the spine is never te
 ### Report
 
 Pass or fail, the suspect with its evidence, the static check result, and the
-collective bandwidths, as text and JSON. Exit code 0, 1 or 2 so that a job prologue
-can gate on it.
+collective bandwidths, as text and JSON. The exit code is 0 only for a pass, so that a
+job prologue can gate on it.
 
 ### Fault model
 
