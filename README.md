@@ -49,8 +49,8 @@ Static check:
   no problems
 
 Evidence:
-  n1-gpu3 to n3-gpu3, 64 MiB: 27% slower than its class (p=1e-24)
-  n0-gpu5 to n1-gpu3, 64 MiB: 26% slower than its class (p=9e-25)
+  n1-gpu3 to n3-gpu3, 64 MiB: 28% slower than its class (p=1e-28)
+  n0-gpu5 to n1-gpu3, 64 MiB: 26% slower than its class (p=1e-27)
   ...
 ```
 
@@ -103,11 +103,13 @@ its samples.
 the GPU on the destination rail, and the spine switches are never tested. Set
 `NCCL_PXN_DISABLE=0` to override this.
 
-**Two tests, one budget.** A Mann-Whitney test per pair finds lasting slowdowns, and a pair
-must also be at least 5 % slower than its class. Lost packets and flapping links leave the
-median alone, so outliers are pooled over all pairs that cross a component and compared
-with the rest by Fisher's exact test. Holm's correction covers both, so a healthy fabric
-fails the pair tests with a chance of at most 1 % (`--budget`).
+**Two tests, one budget.** The first asks whether a pair is slower than the spread of
+healthy pairs explains, and by at least 5 %. The spread is measured in the same run, on the
+faster half of the pairs, so the tolerance adapts to the fabric. The second finds lost
+packets and flapping links, which leave the median alone: samples far above their pair's
+median are pooled over all pairs that cross a component and compared with the rest by
+Fisher's exact test. Holm's correction covers both, so a healthy fabric fails the pair tests
+with a chance of about 1 % (`--budget`).
 
 **Likelihood instead of counting.** For each component, the analysis computes how likely
 the observed slow and normal pairs are if that component were at fault. Endpoints do not
@@ -116,8 +118,9 @@ paths that cross it. Components that fit equally well are reported together.
 
 Rejected:
 
-- *A z-score threshold.* The noise has a heavy tail, so the threshold is either blind or
-  noisy.
+- *A rank test on the samples of each pair.* Healthy pairs differ by a percent or two, and
+  with enough samples every one of them is significant. It broke the false-positive budget
+  as soon as healthy pairs differed by 2 %.
 - *Ranking components by the share of slow pairs.* A bad uplink slows only the pairs routed
   over it, and this score cannot weigh that against a switch that all of them cross.
 - *Localising from all-reduce.* Every rank reports the same time.
@@ -135,7 +138,8 @@ Rejected:
   found but the direction is not named.
 - **A dead link** stops NCCL. The process that waits says which exchange it is stuck in,
   and the job ends on the NCCL timeout without a report.
-- **Tolerance of 5 %.** Smaller lasting differences between pairs are treated as normal.
+- **Small slowdowns.** Lasting differences below 5 % are treated as normal, and more if
+  healthy pairs on the fabric differ more.
 - **Static check** covers NIC ports. It does not read switch ports or compare cabling with
   the topology file.
 - **Independent samples.** The budget assumes that noise hits pairs independently. Noise
