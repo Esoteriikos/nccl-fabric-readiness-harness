@@ -78,14 +78,16 @@ over NVLink to the GPU that owns the destination rail, and the spine is never te
 ### Analysis
 
 1. **Classes.** Pairs are compared only with pairs of the same kind: inside a node,
-   through one leaf, through a spine. Each time is divided by its class median.
-2. **Shift test.** One-sided Mann-Whitney per pair and size against the rest of the
-   class. A pair is flagged only if it is also slower than the class by a minimum
-   effect (5 %), because on real hardware healthy pairs differ by a percent or two
-   and enough samples make any difference significant.
+   through one leaf, through a spine. Each time is divided by the healthy time of its
+   class. That time, and how much healthy pairs differ, are estimated from the faster
+   half of the class, because one bad leaf of four slows half of all leaf-crossing pairs.
+2. **Shift test.** Is a pair's median slower than the spread of healthy pairs explains?
+   Student's t on the logarithm, with one degree of freedom per five pairs because the
+   spread is estimated from few of them. A flagged pair must also be 5 % slower.
 3. **Tail test.** Intermittent errors and flaps leave the median alone and add a few
-   very slow samples, too few per pair to notice. They are counted per component,
-   pooling every pair that crosses it, against the rate elsewhere.
+   very slow samples, too few per pair to notice. Samples far above their own pair's
+   median are counted per component, pooling every pair that crosses it, against the rate
+   elsewhere (Fisher's exact test).
 4. **Budget.** Holm's correction over each family, half the budget to each.
 5. **Localisation.** For each component, the likelihood of the observed slow and
    normal pairs if that component were the faulty one, with each pair weighted by the
@@ -137,3 +139,14 @@ the analysis never sees. It is a test fixture, not a backend.
   ratio cannot weigh that against a switch that all of them cross.
 - 2026-12-26: Pair tests are exchanges, so the faulty direction is not reported. One
   direction at a time would double the test length.
+- 2026-12-26: The class reference moved from the median to the faster half of the class.
+  On generated timings with four leaves and half of one leaf's uplinks taken, the right
+  leaf came first in 67 % of 30 runs with the median and in 100 % after the change.
+- 2026-12-26: The shift test compares pairs, not samples. The version before it was a
+  Mann-Whitney test on samples, plus a tolerance that took the measured spread as exact.
+  When the generated healthy pairs differed by 2 to 4 % it failed 15 to 22 % of healthy
+  runs against a budget of 1 %. The current test failed 8 of 750. The cost is power near
+  the tolerance: a link at 95 % speed was found in 19 of 30 runs, where the rank test with
+  a fixed 5 % tolerance found it in all 30.
+- 2026-12-26: Outliers are counted against the pair's own median. Counted against the
+  class, a healthy pair that is always a little slow looked intermittent.

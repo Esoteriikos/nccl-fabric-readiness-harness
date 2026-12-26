@@ -7,7 +7,7 @@ from concurrent.futures import ProcessPoolExecutor
 import pytest
 
 from fabric_model import FabricModel, Fault
-from fabricready.analysis import _holm, _hypergeometric_tail, analyse
+from fabricready.analysis import _holm, _hypergeometric_tail, _t_tail, analyse
 from fabricready.runner import run
 from trials import Case, Outcome, fabric, trial
 
@@ -21,7 +21,7 @@ CASES = {
     "uplink at half speed": (Case("degraded", "uplink", 0.5), 0.95, 0.75),
     "nic losing packets": (Case("intermittent", "nic", 0.1), 0.95, 0.75),
     "nic link down 20 % of the time": (Case("flapping", "nic", 0.2), 0.75, 0.75),
-    "leaf uplinks half taken": (Case("oversubscribed", "leaf", 0.5), 0.95, 0.75),
+    "leaf uplinks half taken": (Case("oversubscribed", "leaf", 0.5), 0.95, 0.95),
     "nic cabled to the wrong leaf": (Case("miscabled_rail", "port", 0), 0.95, 0.95),
 }
 
@@ -54,6 +54,15 @@ def test_fault_is_detected_and_localised(outcomes, name: str) -> None:
 def test_healthy_fabrics_stay_inside_the_false_positive_budget(outcomes) -> None:
     # With a 1 % budget, more than 3 alarms in 60 runs has a chance of about 0.3 %.
     assert sum(o.detected for o in outcomes["healthy"]) <= 3
+
+
+def test_tolerance_follows_how_much_healthy_pairs_differ(monkeypatch) -> None:
+    monkeypatch.setattr("fabric_model.PAIR_SPREAD", 0.04)
+    topo, schedule = fabric("rail-optimised", 4, 4, 10)
+    results = [analyse(topo, run(schedule, FabricModel(topo, [], seed))) for seed in range(12)]
+    assert all(0.02 < r.pair_spread < 0.06 for r in results)
+    # Healthy pairs here often differ by more than the fixed 5 % tolerance.
+    assert sum(not r.healthy for r in results) <= 1
 
 
 def test_one_bad_uplink_is_not_blamed_on_the_whole_leaf() -> None:
@@ -100,3 +109,9 @@ def test_holm_steps_down_and_stops_at_the_first_failure() -> None:
     tests = [(0.02, "c"), (0.001, "a"), (0.012, "b"), (0.9, "d")]
     assert _holm(tests, 0.05) == ["a", "b", "c"]
     assert _holm(tests, 0.01) == ["a"]
+
+
+def test_t_tail_matches_tables() -> None:
+    assert _t_tail(2.228, 10) == pytest.approx(0.025, rel=0.02)
+    assert _t_tail(3.850, 20) == pytest.approx(0.0005, rel=0.02)
+    assert _t_tail(-2.228, 10) == pytest.approx(0.975, rel=0.02)

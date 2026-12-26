@@ -38,6 +38,7 @@ class Report:
                 "slow_classes": self.analysis.slow_classes,
             },
             "median_bus_bandwidth_gbps": self.analysis.bandwidth,
+            "healthy_pair_spread": self.analysis.pair_spread,
             "notes": self.analysis.notes,
             "settings": asdict(self.settings),
             "schedule": self.run.schedule,
